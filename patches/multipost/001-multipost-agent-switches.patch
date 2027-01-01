@@ -1,0 +1,30 @@
+Description: Add initial MultiPost Agent kernel switches and propagate them to renderer processes.
+This serves as the first custom C++ verification patch layered on top of
+adryfish/fingerprint-chromium (Chromium 150.0.7871.186).
+
+--- a/components/ungoogled/ungoogled_switches.h
++++ b/components/ungoogled/ungoogled_switches.h
+@@ -58,6 +58,12 @@ inline constexpr char kFingerprintMemory[] = "fingerprint-memory";
+ // Specify the device model (reserved, mainly for Apple devices)
+ inline constexpr char kFingerprintDevice[] = "fingerprint-device";
+ 
++// Enable MultiPost Agent kernel mode (reserved for native IPC & AX snapshot)
++inline constexpr char kMultipostAgent[] = "multipost-agent";
++
++// Specify the MultiPost TaskSpace identifier propagated to renderer processes
++inline constexpr char kMultipostTaskSpace[] = "multipost-task-space";
++
+ }  // namespace switches
+ 
+ #endif  // THIRD_PARTY_UNGOOGLED_FINGERPRINTING_SWITCHES_H_
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3882,6 +3882,8 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+       switches::kFingerprintTimezone,
+       switches::kFingerprintMemory,
+       switches::kFingerprintDevice,
++      switches::kMultipostAgent,
++      switches::kMultipostTaskSpace,
+       switches::kForceDeviceScaleFactor,
+       switches::kForceDisplayColorProfile,
+       switches::kForceHighContrast,
