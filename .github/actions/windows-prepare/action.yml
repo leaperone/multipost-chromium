@@ -1,0 +1,26 @@
+name: Prepare Build Environment
+description: Set up Python, copy workspace, and install stage dependencies
+inputs:
+  python-version:
+    description: Python version
+    required: false
+    default: '3.12'
+runs:
+  using: composite
+  steps:
+    - name: Set up Python ${{ inputs.python-version }}
+      uses: actions/setup-python@v6
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Copy checkout and submodules to a short path
+      shell: pwsh
+      run: |
+        robocopy "$env:GITHUB_WORKSPACE" 'C:\mpc' /E /NFL /NDL /NJH /NJS
+        if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+        exit 0
+
+    - name: Setup Stage
+      shell: pwsh
+      run: npm install
+      working-directory: ./.github/actions/windows-stage

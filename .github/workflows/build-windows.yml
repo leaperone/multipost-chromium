@@ -1,0 +1,35 @@
+name: Build MultiPost Chromium (Windows x64)
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]+.[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-windows-steps.yml
+
+  release:
+    name: Release Windows packages
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: multipost-chromium-windows-x64
+          path: release/
+      - uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            release/multipost-chromium-*-windows_x64.zip
+            release/multipost-chromium-*-windows_x64_installer.exe

@@ -1,0 +1,48 @@
+name: Build MultiPost Chromium (macOS)
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]+.[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        arch: [arm64, x86_64]
+      max-parallel: 2
+      fail-fast: false
+    uses: ./.github/workflows/build-macos-steps.yml
+    with:
+      arch: ${{ matrix.arch }}
+
+  release:
+    name: Release macOS packages
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: multipost-chromium-macos-arm64
+          path: release/
+      - uses: actions/download-artifact@v4
+        with:
+          name: multipost-chromium-macos-x86_64
+          path: release/
+      - uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            release/multipost-chromium-*-arm64-macos.dmg
+            release/multipost-chromium-*-arm64-macos.dmg.hashes.md
+            release/multipost-chromium-*-x86_64-macos.dmg
+            release/multipost-chromium-*-x86_64-macos.dmg.hashes.md
