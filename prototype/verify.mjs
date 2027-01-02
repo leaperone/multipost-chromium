@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { build, dataDirectory, start } from './driver.mjs';
@@ -154,13 +154,35 @@ async function probe(profile, number) {
 
 async function screenshot(profile, number) {
   await probe(profile, number);
-  await sleep(350);
+  await sleep(650);
   const path = join(evidence, profile + '.png');
   execFileSync('/usr/sbin/screencapture', ['-x', '-o', '-l' + number, path]);
   const image = readFileSync(path);
   assert.equal(image.toString('hex', 0, 8), '89504e470d0a1a0a');
   assert(image.readUInt32BE(16) >= 600 && image.readUInt32BE(20) >= 320);
-  record('window capture', { profile, width: image.readUInt32BE(16), height: image.readUInt32BE(20) });
+  const width = image.readUInt32BE(16);
+  const height = image.readUInt32BE(20);
+  const { sidebarWidth, windowWidth } = await test('probe');
+  // Hit testing can succeed even when the compositor covers the entire sidebar.
+  // Inspect pixels inside the navigation area, excluding the native title bar.
+  const scale = width / windowWidth;
+  const size = String(Math.floor((sidebarWidth - 32) * scale / 4) * 4);
+  const crop = join(folder, 'sidebar-check.bmp');
+  const colors = new Set();
+  try {
+    execFileSync('/usr/bin/sips', ['-c', size, size, '--cropOffset',
+      String(Math.round(46 * scale)), String(Math.round(16 * scale)),
+      '-s', 'format', 'bmp', path, '--out', crop]);
+    const bmp = readFileSync(crop);
+    const stride = bmp.readUInt16LE(28) / 8;
+    assert(stride === 3 || stride === 4);
+    for (let i = bmp.readUInt32LE(10); i + stride <= bmp.length; i += stride)
+      colors.add(bmp.readUIntLE(i, 3));
+  } finally {
+    rmSync(crop, { force: true });
+  }
+  assert(colors.size >= 16, 'Sidebar is blank in ' + profile + ' capture');
+  record('window capture', { profile, width, height, sidebarWidth, colors: colors.size });
 }
 
 async function keyboard(number) {
@@ -287,6 +309,9 @@ try {
       window.sessionNonce = crypto.randomUUID(); window.scrollTo(0, ${profile === 'work' ? 317 : 211})`);
     const data = saved[profile] = await page.evaluate(website);
     assert(data.y > 0 && data.nonce);
+    record('isolated site and extension', {
+      profile, origin, account: data.account, extensions: data.ids, scroll: data.y,
+    });
   }
   await assert.rejects(activate('work', pages.personal.targetId), /not in this profile/);
   await select('personal');
@@ -301,10 +326,12 @@ try {
   record('work selected via sidebar mouse events', true);
   await test('background');
   await probe('work', number);
+  record('background Show and Activate preserved selection', true);
+  assert.deepEqual(await assertIdentity(pages.work, 'work'), saved.work);
+  await screenshot('work', number);
   await keyboard(number);
   await activate('work', pages.work.targetId);
   assert.deepEqual(await assertIdentity(pages.work, 'work'), saved.work);
-  await screenshot('work', number);
   await select('personal');
   assert.deepEqual(await assertIdentity(pages.personal, 'personal'), saved.personal);
   record('form, scroll position and JS nonce retained', true);
@@ -314,6 +341,7 @@ try {
   await test('closeWindow');
   await waitFor('work window closed', async () =>
     app.exited || (await current()).profiles.length === 0);
+  record('closed shared window while work was active', true);
   await shutdown();
   await restore();
   await shutdown();

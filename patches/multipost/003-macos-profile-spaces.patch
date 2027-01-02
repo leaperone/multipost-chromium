@@ -319,13 +319,14 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTIPOST_SPACES_H_
 --- /dev/null
 +++ b/chrome/browser/ui/views/frame/multipost_spaces.mm
-@@ -0,0 +1,922 @@
+@@ -0,0 +1,928 @@
 +// Copyright 2027 The MultiPost Authors
 +// Use of this source code is governed by a BSD-style license.
 +
 +#include "chrome/browser/ui/views/frame/multipost_spaces.h"
 +
 +#import <Cocoa/Cocoa.h>
++#import <QuartzCore/QuartzCore.h>
 +#import <WebKit/WebKit.h>
 +
 +#include <algorithm>
@@ -914,6 +915,7 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +    data.Set("sameWidget", shared);
 +    data.Set("sidebarWidth", static_cast<int>(NSWidth(sidebar.view.bounds)));
 +    data.Set("clientInset", view->x());
++    data.Set("windowWidth", static_cast<int>(NSWidth(window.frame)));
 +    data.Set("locationFocused",
 +             bar && bar->Contains(widget->GetFocusManager()->GetFocusedView()));
 +    data.Set("key", static_cast<bool>(window.isKeyWindow));
@@ -1214,6 +1216,10 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +  config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
 +  [config.userContentController addScriptMessageHandler:self name:@"spaces"];
 +  self.view = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
++  // Chromium reorders native subviews as tabs attach. Keep this view above
++  // the full-window compositor layer inside the reserved sidebar rectangle.
++  self.view.wantsLayer = YES;
++  self.view.layer.zPosition = 1;
 +  self.view.navigationDelegate = self;
 +  [self.view loadFileURL:file allowingReadAccessToURL:file];
 +}
