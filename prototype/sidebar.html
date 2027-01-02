@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>MultiPost</title>
+<style>
+  :root { color-scheme: light dark; font: 13px -apple-system, system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px 10px; height: 100vh; display: flex; flex-direction: column;
+    gap: 14px; background: light-dark(#edf1f6, #22262d); color: light-dark(#202832, #f3f4f6); }
+  h1 { font-size: 15px; margin: 0 8px; }
+  button { font: inherit; color: inherit; border: 0; border-radius: 7px; padding: 8px;
+    background: transparent; text-align: left; display: flex; gap: 7px; align-items: center; }
+  button:focus-visible { outline: 2px solid light-dark(#225ac9, #8bb6ff); outline-offset: -2px; }
+  button:hover { background: light-dark(#121a2610, #ffffff14); }
+  #spaces { display: flex; gap: 4px; }
+  #spaces button { flex: 1; justify-content: center; }
+  [aria-pressed=true], .row:has([aria-current=true]) { background: light-dark(white, #414854); font-weight: 600; }
+  svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.65;
+    stroke-linecap: round; stroke-linejoin: round; }
+  [aria-pressed=true] svg { color: light-dark(#225ac9, #8bb6ff); }
+  #tabs { overflow-y: auto; }
+  .row { display: flex; border-radius: 7px; align-items: center; margin-bottom: 3px; }
+  .tab { flex: 1; min-width: 0; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .close { padding: 7px; }
+  .close svg { width: 14px; height: 14px; }
+  #error { font-size: 12px; margin: 0 8px; }
+</style>
+<h1>MultiPost</h1>
+<nav id="spaces" aria-label="空间">
+  <button id="personal" aria-pressed="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 12 3l9 7v11h-6v-7H9v7H3Z"/></svg>个人
+  </button>
+  <button id="work" aria-pressed="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="15" rx="3"/><path d="M8 6V3h8v3M7 6v15M17 6v15"/></svg>工作
+  </button>
+</nav>
+<button id="new"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建标签页</button>
+<nav id="tabs" aria-label="当前空间的标签页"></nav>
+<div id="error" role="alert"></div>
+<template id="row">
+  <div class="row">
+    <button class="tab"></button>
+    <button class="close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+  </div>
+</template>
+<script>
+  'use strict';
+  const find = id => document.getElementById(id);
+  let current;
+  function send(action, profile = current, targetId) {
+    find('error').textContent = '';
+    window.webkit.messageHandlers.spaces.postMessage({action, profile, targetId: targetId || ''});
+  }
+  for (const button of find('spaces').children) {
+    button.onclick = () => send('switchProfile', button.id);
+  }
+  find('new').onclick = () => send('openTab');
+  function render(state) {
+    current = state.current;
+    for (const button of find('spaces').children) {
+      button.setAttribute('aria-pressed', String(button.id === current));
+    }
+    const tabs = find('tabs');
+    const previousFocus = document.activeElement?.dataset.key;
+    const rows = new Map([...tabs.children].map(row => [row.dataset.id, row]));
+    const space = state.profiles.find(profile => profile.id === current);
+    for (const [index, tab] of (space?.tabs || []).entries()) {
+      const row = rows.get(tab.targetId) || find('row').content.firstElementChild.cloneNode(true);
+      rows.delete(tab.targetId);
+      row.dataset.id = tab.targetId;
+      const select = row.querySelector('.tab');
+      const close = row.querySelector('.close');
+      const title = tab.title || '新标签页';
+      select.dataset.key = tab.targetId;
+      close.dataset.key = 'close-' + tab.targetId;
+      select.textContent = select.title = title;
+      select.setAttribute('aria-current', String(tab.active));
+      close.setAttribute('aria-label', '关闭 ' + title);
+      select.onclick = () => send('activateTab', space.id, tab.targetId);
+      close.onclick = () => send('closeTab', space.id, tab.targetId);
+      if (tabs.children[index] !== row) tabs.insertBefore(row, tabs.children[index] || null);
+    }
+    for (const row of rows.values()) row.remove();
+    if (previousFocus && document.activeElement === document.body) {
+      ([...tabs.querySelectorAll('button')].find(b => b.dataset.key === previousFocus)
+        || tabs.querySelector('[aria-current=true]') || find('new')).focus();
+    }
+  }
+  send('ready', '');
+</script>
+</html>

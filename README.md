@@ -7,6 +7,8 @@ Custom Chromium kernel build pipeline for **MultiPost Browser**, layering MultiP
 - **Upstream Chromium**: `150.0.7871.186` (via `adryfish/fingerprint-chromium@150.0.7871.186` submodule)
 - **Custom MultiPost Patches** (`patches/multipost/`):
   - `001-multipost-agent-switches.patch` — adds `--multipost-agent` and `--multipost-task-space` switches and propagates them from Browser process to Renderer processes (end-to-end verification patch for CI builds).
+  - `002-restore-runtime-bindings.patch` restores upstream V8 Runtime events and global bindings on all three platforms.
+  - `003-macos-profile-spaces.patch` adds the opt-in [single-window profile prototype](prototype/README.md) through the macOS series.
 - **Target**: Linux `x86_64` AppImage & `.tar.xz` built on free public GitHub Actions runners via staged ninja relay (`prep` -> `build_part_01..10` -> `package`).
 
 ## Windows / macOS

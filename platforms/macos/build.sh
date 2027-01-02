@@ -4,6 +4,11 @@ set -eux
 
 # Build script for local macOS environment
 
+if [[ ${1:-} == --dev ]]; then
+  shift
+  exec bash "$(dirname "$0")/build_dev.sh" "$@"
+fi
+
 # Some path variables
 _root_dir="$(dirname "$(greadlink -f "$0")")"
 _download_cache="$_root_dir/build/download_cache"

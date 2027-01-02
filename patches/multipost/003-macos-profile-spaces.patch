@@ -1,0 +1,1053 @@
+Description: Host two persistent profiles in one opt-in macOS browser window.
+Keep one BrowserView per profile and accept space commands only on the inherited pipe.
+
+--- a/content/browser/devtools/devtools_pipe_handler.cc
++++ b/content/browser/devtools/devtools_pipe_handler.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+
+ #include "content/browser/devtools/devtools_pipe_handler.h"
++#include "content/public/browser/multipost_pipe.h"
++#include "base/strings/string_view_util.h"
+
+ #include "base/containers/span.h"
+ #include "base/task/thread_pool.h"
+@@ -391,6 +393,14 @@
+
+ }  // namespace
+
++namespace {
++MultiPostCommand g_multipost_command = nullptr;
++}  // namespace
++
++void SetMultiPostCommand(MultiPostCommand command) {
++  g_multipost_command = command;
++}
++
+ // DevToolsPipeHandler ---------------------------------------------------
+
+ DevToolsPipeHandler::DevToolsPipeHandler(int read_fd,
+@@ -445,6 +455,19 @@
+ }
+
+ void DevToolsPipeHandler::HandleMessage(std::vector<uint8_t> message) {
++  if (browser_target_ && mode_ == ProtocolMode::kASCIIZ && g_multipost_command) {
++    const auto json = base::as_string_view(message);
++    if (json.find("MultiPost.") != std::string_view::npos &&
++        g_multipost_command(json, base::BindOnce(
++            [](base::WeakPtr<DevToolsPipeHandler> pipe, std::string response) {
++              if (pipe && pipe->pipe_writer_) {
++                pipe->pipe_writer_->Write(base::as_byte_span(response));
++              }
++            },
++            weak_factory_.GetWeakPtr()))) {
++      return;
++    }
++  }
+   if (browser_target_)
+     browser_target_->DispatchProtocolMessage(this, message);
+ }
+--- a/chrome/browser/devtools/remote_debugging_server.cc
++++ b/chrome/browser/devtools/remote_debugging_server.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "chrome/browser/devtools/remote_debugging_server.h"
++#include "chrome/browser/ui/views/frame/multipost_spaces.h"
+
+ #include <memory>
+ #include <optional>
+@@ -324,6 +325,7 @@
+ }
+
+ void RemoteDebuggingServer::StartPipeHandler() {
++  multipost::RegisterPipe();
+   content::DevToolsAgentHost::StartRemoteDebuggingPipeHandler(
+       base::BindOnce(&ChromeDevToolsManagerDelegate::CloseBrowserSoon));
+ }
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -3226,6 +3226,8 @@
+       "views/frame/browser_native_widget_factory_mac.mm",
+       "views/frame/browser_native_widget_mac.h",
+       "views/frame/browser_native_widget_mac.mm",
++      "views/frame/multipost_spaces.h",
++      "views/frame/multipost_spaces.mm",
+       "views/frame/immersive_mode_controller_mac.h",
+       "views/frame/immersive_mode_controller_mac.mm",
+       "views/frame/immersive_mode_overlay_views_mac.h",
+@@ -3268,6 +3270,7 @@
+     frameworks = [
+       "Carbon.framework",
+       "LocalAuthenticationEmbeddedUI.framework",
++      "WebKit.framework",
+       "Quartz.framework",
+     ]
+   }
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -156,7 +156,11 @@
+   ~BrowserView() override;
+
+   void set_browser_widget(std::unique_ptr<BrowserWidget> widget) {
+-    browser_widget_ = std::move(widget);
++    owned_browser_widget_ = std::move(widget);
++    AttachBrowserWidget(owned_browser_widget_.get());
++  }
++  void AttachBrowserWidget(BrowserWidget* widget) {
++    browser_widget_ = widget;
+     paint_as_active_subscription_ =
+         browser_widget_->RegisterPaintAsActiveChangedCallback(
+             base::BindRepeating(&BrowserView::PaintAsActiveChanged,
+@@ -1103,8 +1107,9 @@
+   class ExclusiveAccessContextImpl;
+   std::unique_ptr<ExclusiveAccessContextImpl> exclusive_access_context_;
+
+-  // The BrowserWidget that owns this view.
+-  std::unique_ptr<BrowserWidget> browser_widget_;
++  // Only the original client owns the window. Its sibling borrows the widget.
++  std::unique_ptr<BrowserWidget> owned_browser_widget_;
++  raw_ptr<BrowserWidget> browser_widget_ = nullptr;
+
+   // The owning Browser object. `browser_` will outlive this.
+   const raw_ptr<Browser> browser_;
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/multipost_spaces.h"
+
+ #include <stdint.h>
+
+@@ -1156,6 +1157,9 @@
+ // static
+ BrowserView* BrowserView::GetBrowserViewForBrowser(
+     const BrowserWindowInterface* browser) {
++  if (auto* view = multipost::FindSpaceView(browser)) {
++    return view;
++  }
+   // It might look like this method should be implemented as:
+   //   return static_cast<BrowserView*>(browser->window())
+   // but in fact in unit tests browser->window() may not be a BrowserView even
+@@ -4112,6 +4116,9 @@
+ }
+
+ void BrowserView::DeleteBrowserWindow() {
++  if (multipost::DetachSpace(this)) {
++    return;
++  }
+   CHECK(browser_widget_);
+
+   // Window placement is expected to be saved when the window closes.
+@@ -4120,7 +4127,7 @@
+   // before the frame is destroyed to mitigate UAF risk.
+   browser_widget_->SaveWindowPlacementIfNeeded();
+
+-  browser_widget_.reset();
++  owned_browser_widget_.reset();
+   // BrowserWidget owns BrowserView in its views::View hierarchy and `this` will
+   // not be valid after this returns.
+ }
+@@ -5890,7 +5897,8 @@
+     return;
+   }
+
+-  const bool is_active = browser_widget_->ShouldPaintAsActive();
++  const bool is_active =
++      multipost::IsForeground(this) && browser_widget_->ShouldPaintAsActive();
+
+   // TODO: Unify semantics of "active" between the BrowserList and
+   // BrowserWindowInterface clients. The latter is more accurate definition
+--- a/chrome/browser/ui/views/frame/browser_window_factory.cc
++++ b/chrome/browser/ui/views/frame/browser_window_factory.cc
+@@ -5,6 +5,7 @@
+ #include <memory>
+
+ #include "build/build_config.h"
++#include "chrome/browser/ui/views/frame/multipost_spaces.h"
+ #include "chrome/browser/ui/browser_window_deleter.h"
+ #include "chrome/browser/ui/fullscreen/browser_window_fullscreen_controller.h"
+ #include "chrome/browser/ui/views/frame/browser_native_widget_factory.h"
+@@ -51,7 +52,12 @@
+ #if BUILDFLAG(IS_CHROMEOS)
+   view = new BrowserViewAsh(browser);
+ #else
+-  view = new BrowserView(browser);
++  view = multipost::CreateSpaceView(browser);
++  if (!view) {
++    view = new BrowserView(browser);
++  } else if (view->browser_widget()) {
++    return std::unique_ptr<BrowserWindow, BrowserWindowDeleter>(view);
++  }
+ #endif
+   auto browser_widget = std::make_unique<BrowserWidget>(view);
+   view->set_browser_widget(std::move(browser_widget));
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "chrome/browser/ui/views/frame/browser_frame_view_mac.h"
++#include "chrome/browser/ui/views/frame/multipost_spaces.h"
+
+ #include <algorithm>
+ #include <vector>
+@@ -351,7 +352,9 @@
+ // BrowserFrameViewMac, views::FrameView implementation:
+
+ gfx::Rect BrowserFrameViewMac::GetBoundsForClientView() const {
+-  return bounds();
++  gfx::Rect client = bounds();
++  client.Inset(gfx::Insets::TLBR(0, multipost::SidebarWidth(GetBrowserView()), 0, 0));
++  return client;
+ }
+
+ gfx::Rect BrowserFrameViewMac::GetWindowBoundsForClientBounds(
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -6,6 +6,7 @@
+
+ #import "base/apple/foundation_util.h"
+ #include "base/memory/raw_ptr.h"
++#include "chrome/browser/ui/views/frame/multipost_spaces.h"
+ #include "base/metrics/user_metrics.h"
+ #include "base/metrics/user_metrics_action.h"
+ #include "base/notimplemented.h"
+@@ -201,7 +202,7 @@
+
+ void BrowserNativeWidgetMac::OnFocusWindowToolbar() {
+   if (browser_view_) {
+-    chrome::ExecuteCommand(browser_view_->browser(), IDC_FOCUS_TOOLBAR);
++    chrome::ExecuteCommand(multipost::CommandView(browser_view_)->browser(), IDC_FOCUS_TOOLBAR);
+   }
+ }
+
+@@ -234,7 +235,7 @@
+ void BrowserNativeWidgetMac::ValidateUserInterfaceItem(
+     int32_t tag,
+     remote_cocoa::mojom::ValidateUserInterfaceItemResult* result) {
+-  Browser* const browser = browser_view_ ? browser_view_->browser() : nullptr;
++  Browser* const browser = browser_view_ ? multipost::CommandView(browser_view_)->browser() : nullptr;
+   if (!browser || !chrome::SupportsCommand(browser, tag)) {
+     result->enable = false;
+     return;
+@@ -430,7 +431,7 @@
+     return false;
+   }
+
+-  Browser* const browser = browser_view_->browser();
++  Browser* const browser = multipost::CommandView(browser_view_)->browser();
+
+   if (is_before_first_responder) {
+     // The specification for this private extensions API is incredibly vague.
+@@ -468,7 +469,7 @@
+     return false;
+   }
+
+-  Browser* browser = browser_view_->browser();
++  Browser* browser = multipost::CommandView(browser_view_)->browser();
+
+   if (command == IDC_TOGGLE_VERTICAL_TABS) {
+     if (auto* controller =
+--- a/chrome/browser/ui/browser_window/internal/browser_collection.cc
++++ b/chrome/browser/ui/browser_window/internal/browser_collection.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "chrome/browser/ui/browser_window/public/browser_collection.h"
++#include "base/command_line.h"
+
+ #include "base/scoped_observation.h"
+ #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
+@@ -91,7 +92,9 @@
+       return false;
+     }
+     return true;
+-  });
++  }, base::CommandLine::ForCurrentProcess()->HasSwitch("multipost-spaces")
++         ? Order::kActivation
++         : Order::kCreation);
+   return found;
+ }
+
+--- /dev/null
++++ b/content/public/browser/multipost_pipe.h
+@@ -0,0 +1,19 @@
++#ifndef CONTENT_PUBLIC_BROWSER_MULTIPOST_PIPE_H_
++#define CONTENT_PUBLIC_BROWSER_MULTIPOST_PIPE_H_
++
++#include <string>
++#include <string_view>
++
++#include "base/functional/callback.h"
++#include "content/common/content_export.h"
++
++namespace content {
++
++// The browser registers its handler only when it starts the inherited pipe.
++using MultiPostReply = base::OnceCallback<void(std::string)>;
++using MultiPostCommand = bool (*)(std::string_view, MultiPostReply);
++CONTENT_EXPORT void SetMultiPostCommand(MultiPostCommand command);
++
++}  // namespace content
++
++#endif  // CONTENT_PUBLIC_BROWSER_MULTIPOST_PIPE_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/multipost_spaces.h
+@@ -0,0 +1,20 @@
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_MULTIPOST_SPACES_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_MULTIPOST_SPACES_H_
++
++class Browser;
++class BrowserView;
++class BrowserWindowInterface;
++
++namespace multipost {
++
++void RegisterPipe();
++BrowserView* CreateSpaceView(Browser* browser);
++BrowserView* FindSpaceView(const BrowserWindowInterface* browser);
++BrowserView* CommandView(BrowserView* view);
++bool IsForeground(const BrowserView* view);
++bool DetachSpace(BrowserView* view);
++int SidebarWidth(const BrowserView* view);
++
++}  // namespace multipost
++
++#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTIPOST_SPACES_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/multipost_spaces.mm
+@@ -0,0 +1,731 @@
++// Copyright 2027 The MultiPost Authors
++// Use of this source code is governed by a BSD-style license.
++
++#include "chrome/browser/ui/views/frame/multipost_spaces.h"
++
++#import <Cocoa/Cocoa.h>
++#import <WebKit/WebKit.h>
++
++#include <array>
++#include <string>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/values.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/extensions/extension_util.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/sessions/session_restore.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/browser_tabstrip.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_features.h"
++#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "chrome/browser/ui/startup/startup_tab.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/browser_widget.h"
++#include "chrome/browser/ui/views/location_bar/location_bar_view.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/multipost_pipe.h"
++#include "content/public/browser/web_contents.h"
++#include "extensions/browser/unpacked_installer.h"
++#include "extensions/common/extension.h"
++#include "ui/views/focus/focus_manager.h"
++#include "url/gurl.h"
++
++@interface MPSpacesSidebar
++    : NSObject <WKNavigationDelegate, WKScriptMessageHandler>
++@property(nonatomic, strong) WKWebView* view;
++@property(nonatomic, strong) NSURL* source;
++- (void)mount:(NSWindow*)window file:(NSURL*)file width:(CGFloat)width;
++- (void)detach;
++@end
++
++namespace multipost {
++namespace {
++constexpr int kWidth = 224;
++constexpr std::array<const char*, 2> kNames = {"personal", "work"};
++constexpr std::array<const char*, 2> kFolders = {"Default", "Profile 1"};
++
++int Index(std::string_view name) {
++  return name == kNames[0] ? 0 : name == kNames[1] ? 1 : -1;
++}
++
++std::string Field(const base::DictValue& dict, std::string_view key) {
++  const auto* text = dict.FindString(key);
++  return text ? *text : std::string();
++}
++
++std::string Target(content::WebContents* contents) {
++  return content::DevToolsAgentHost::GetOrCreateFor(contents)->GetId();
++}
++
++using Reply = base::OnceCallback<void(base::DictValue, std::string)>;
++
++void Send(Reply reply, base::DictValue data = {}, std::string error = {}) {
++  std::move(reply).Run(std::move(data), std::move(error));
++}
++
++struct Spaces : TabStripModelObserver {
++  std::array<base::WeakPtr<BrowserView>, 2> views;
++  int active = -1;
++  int owner = -1;
++  int loading = -1;
++  bool closing = false;
++  bool refresh_pending = false;
++  MPSpacesSidebar* __strong sidebar = nil;
++
++  BrowserView* Current() const {
++    return active < 0 ? nullptr : views[active].get();
++  }
++
++  BrowserView* Guest() const {
++    return owner < 0 ? nullptr : views[1 - owner].get();
++  }
++
++  int Slot(const BrowserView* view) const {
++    for (int i : {0, 1}) {
++      if (view && views[i].get() == view) {
++        return i;
++      }
++    }
++    return -1;
++  }
++
++  void OnTabStripModelChanged(TabStripModel*,
++                              const TabStripModelChange&,
++                              const TabStripSelectionChange&) override {
++    Refresh();
++  }
++
++  void OnTabChangedAt(tabs::TabInterface*, int, TabChangeType) override {
++    Refresh();
++  }
++
++  void Refresh();
++  void Select(int index);
++  void Loaded(int index, Reply reply, Profile* profile);
++  base::DictValue Snapshot();
++  void Run(std::string_view action, const base::DictValue& params, Reply reply);
++  void Test(const base::DictValue& params, Reply reply);
++};
++
++Spaces& State() {
++  static base::NoDestructor<Spaces> state;
++  return *state;
++}
++
++// The guest is a second client view. Only the first view is the WidgetDelegate.
++class SpaceView final : public BrowserView {
++ public:
++  explicit SpaceView(Browser* browser) : BrowserView(browser) {}
++
++  void Show() override {
++    if (State().Current() == this) {
++      BrowserView::Show();
++    }
++  }
++  void ShowInactive() override {
++    if (State().Current() == this) {
++      BrowserView::ShowInactive();
++    }
++  }
++  void Activate() override {
++    if (State().Current() == this) {
++      BrowserView::Activate();
++    }
++  }
++  void Hide() override {
++    if (State().Current() == this && !State().closing) {
++      BrowserView::Hide();
++    }
++  }
++  bool IsActive() const override {
++    return State().Current() == this && BrowserView::IsActive();
++  }
++  bool IsVisible() const override {
++    return State().Current() == this && BrowserView::IsVisible();
++  }
++  bool IsVisibleOnScreen() const override {
++    return State().Current() == this && BrowserView::IsVisibleOnScreen();
++  }
++
++  void OnWidgetActivationChanged(views::Widget* widget, bool active) override {
++    BrowserView::OnWidgetActivationChanged(widget,
++                                           active && IsForeground(this));
++  }
++
++  bool AcceleratorPressed(const ui::Accelerator& accelerator) override {
++    return IsForeground(this) && BrowserView::AcceleratorPressed(accelerator);
++  }
++
++  void Close() override {
++    if (State().Guest() == this) {
++      browser()->OnWindowClosing();
++      return;
++    }
++    BrowserView::Close();
++  }
++
++  views::CloseRequestResult OnWindowCloseRequested() override {
++    auto& state = State();
++    if (auto* guest = state.Guest()) {
++      // The owner must remain alive until the other Browser's asynchronous
++      // close and window teardown have released their Widget references.
++      state.closing = true;
++      guest->Close();
++      return views::CloseRequestResult::kCannotClose;
++    }
++    return BrowserView::OnWindowCloseRequested();
++  }
++
++ protected:
++  void OnBoundsChanged(const gfx::Rect& previous) override {
++    BrowserView::OnBoundsChanged(previous);
++    if (auto* guest = State().Guest(); guest && guest != this) {
++      guest->SetBoundsRect(bounds());
++    }
++  }
++};
++
++void Spaces::Select(int index) {
++  auto* next = views[index].get();
++  auto* previous = Current();
++  auto* widget = next->browser_widget();
++  if (previous && previous != next) {
++    widget->GetFocusManager()->ClearFocus();
++    previous->SetVisible(false);
++    previous->browser()->DidBecomeInactive();
++    previous->OnWidgetActivationChanged(widget, false);
++  }
++  active = index;
++  widget->SetNativeWindowProperty(BrowserView::kBrowserViewKey, next);
++  widget->SetNativeWindowProperty(Profile::kProfileKey, next->GetProfile());
++  next->SetVisible(true);
++  next->InvalidateLayout();
++  next->browser()->DidBecomeActive();
++  if (previous != next) {
++    next->OnWidgetActivationChanged(widget, widget->IsActive());
++    if (auto* page = next->GetActiveWebContents()) {
++      page->Focus();
++    }
++  }
++  widget->UpdateWindowTitle();
++  Refresh();
++}
++
++base::DictValue Spaces::Snapshot() {
++  base::DictValue result;
++  base::ListValue profiles;
++  for (int i : {0, 1}) {
++    auto* view = views[i].get();
++    if (!view || view->browser()->IsDeleteScheduled()) {
++      continue;
++    }
++    auto* strip = view->browser()->tab_strip_model();
++    base::ListValue tabs;
++    for (int n = 0; n < strip->count(); ++n) {
++      auto* page = strip->GetWebContentsAt(n);
++      tabs.Append(base::DictValue()
++                      .Set("targetId", Target(page))
++                      .Set("title", page->GetTitle())
++                      .Set("url", page->GetVisibleURL().spec())
++                      .Set("active", n == strip->active_index()));
++    }
++    profiles.Append(base::DictValue()
++                        .Set("id", kNames[i])
++                        .Set("browserContextId", view->GetProfile()->UniqueId())
++                        .Set("tabs", std::move(tabs)));
++  }
++  result.Set("profiles", std::move(profiles));
++  if (auto* view = Current()) {
++    result.Set("current", kNames[active]);
++    NSWindow* window = view->GetNativeWindow().GetNativeNSWindow();
++    result.Set("windowNumber", static_cast<int>(window.windowNumber));
++  }
++  return result;
++}
++
++void Spaces::Refresh() {
++  if (!sidebar || refresh_pending) {
++    return;
++  }
++  refresh_pending = true;
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce([] {
++        auto& state = State();
++        state.refresh_pending = false;
++        if (!state.sidebar || !state.Current() || state.closing) {
++          return;
++        }
++        if (auto json = base::WriteJson(state.Snapshot())) {
++          [state.sidebar.view evaluateJavaScript:base::SysUTF8ToNSString(
++                                                     "render(" + *json + ")")
++                               completionHandler:nil];
++        }
++      }));
++}
++
++void Spaces::Loaded(int index, Reply reply, Profile* profile) {
++  if (!profile || profile->IsOffTheRecord() || closing ||
++      Browser::GetCreationStatusForProfile(profile) !=
++          BrowserWindowInterface::CreationStatus::kOk) {
++    loading = -1;
++    return Send(std::move(reply), {}, "Cannot load a regular profile");
++  }
++  SessionRestore::RestoreSession(
++      profile, nullptr,
++      SessionRestore::SYNCHRONOUS | SessionRestore::RESTORE_BROWSER |
++          SessionRestore::ALWAYS_CREATE_TABBED_BROWSER,
++      StartupTabs());
++  loading = -1;
++  auto* view = views[index].get();
++  if (!view) {
++    return Send(std::move(reply), {}, "Window creation failed");
++  }
++  auto* strip = view->browser()->tab_strip_model();
++  strip->AddObserver(this);
++  if (!sidebar) {
++    const auto file =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(
++            "multipost-spaces");
++    sidebar = [[MPSpacesSidebar alloc] init];
++    [sidebar mount:view->GetNativeWindow().GetNativeNSWindow()
++              file:[NSURL fileURLWithPath:base::SysUTF8ToNSString(file.value())]
++             width:kWidth];
++  }
++  Select(active);
++  Send(std::move(reply), Snapshot());
++}
++
++void Spaces::Run(std::string_view action,
++                 const base::DictValue& params,
++                 Reply reply) {
++  if (closing || loading >= 0) {
++    return Send(std::move(reply), {}, "Window busy");
++  }
++  if (action == "listProfiles" || action == "getCurrentProfile") {
++    return Send(std::move(reply), Snapshot());
++  }
++  if (action == "test" &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("multipost-test")) {
++    return Test(params, std::move(reply));
++  }
++
++  const int index = Index(Field(params, "profile"));
++  if (index < 0) {
++    return Send(std::move(reply), {}, "Unknown profile");
++  }
++  auto* view = views[index].get();
++  if (action == "ensureProfile") {
++    if (view) {
++      return Send(std::move(reply), Snapshot());
++    }
++    auto* manager = g_browser_process->profile_manager();
++    if (!manager) {
++      return Send(std::move(reply), {}, "Profiles unavailable");
++    }
++    loading = index;
++    manager->CreateProfileAsync(
++        manager->user_data_dir().AppendASCII(kFolders[index]),
++        base::BindOnce(&Spaces::Loaded, base::Unretained(this), index,
++                       std::move(reply)));
++    return;
++  }
++  if (!view || view->browser()->IsDeleteScheduled()) {
++    return Send(std::move(reply), {}, "Profile not open");
++  }
++  if (action == "switchProfile") {
++    Select(index);
++    return Send(std::move(reply), Snapshot());
++  }
++  if (action == "openTab") {
++    GURL url(Field(params, "url"));
++    if (url.is_empty()) {
++      url = GURL("about:blank");
++    }
++    if (!url.is_valid() ||
++        (!url.SchemeIsHTTPOrHTTPS() && !url.IsAboutBlank())) {
++      return Send(std::move(reply), {}, "Unsupported tab URL");
++    }
++    auto* page = chrome::AddAndReturnTabAt(view->browser(), url, -1, true);
++    if (!page) {
++      return Send(std::move(reply), {}, "Cannot open tab");
++    }
++    return Send(std::move(reply), Snapshot().Set("targetId", Target(page)));
++  }
++  if (action != "activateTab" && action != "closeTab") {
++    return Send(std::move(reply), {}, "Unknown action");
++  }
++  auto* strip = view->browser()->tab_strip_model();
++  const auto id = Field(params, "targetId");
++  for (int i = 0; i < strip->count(); ++i) {
++    if (Target(strip->GetWebContentsAt(i)) != id) {
++      continue;
++    }
++    if (action == "activateTab") {
++      strip->ActivateTabAt(i);
++    } else {
++      if (strip->count() == 1) {
++        chrome::AddTabAt(view->browser(), GURL("about:blank"), -1, true);
++      }
++      strip->CloseWebContentsAt(i, 0);
++    }
++    return Send(std::move(reply), Snapshot());
++  }
++  Send(std::move(reply), {}, "Tab not in this profile");
++}
++
++bool PerformMenuItem(NSMenu* menu, int command) {
++  for (NSMenuItem* item in menu.itemArray) {
++    if (item.submenu && PerformMenuItem(item.submenu, command)) {
++      return true;
++    }
++    if (item.tag == command && item.action) {
++      [menu update];
++      if (!item.enabled) {
++        return false;
++      }
++      [menu performActionForItemAtIndex:[menu indexOfItem:item]];
++      return true;
++    }
++  }
++  return false;
++}
++
++// These probes are available only to the test driver, never the sidebar.
++void Spaces::Test(const base::DictValue& params, Reply reply) {
++  auto* view = Current();
++  if (!view) {
++    return Send(std::move(reply), {}, "No window");
++  }
++  const auto op = Field(params, "op");
++  auto native = view->GetNativeWindow();
++  NSWindow* window = native.GetNativeNSWindow();
++  if (op == "installFixture") {
++    const int index = Index(Field(params, "profile"));
++    if (index < 0 || !views[index]) {
++      return Send(std::move(reply), {}, "Unknown fixture");
++    }
++    auto* profile = views[index]->GetProfile();
++    extensions::util::SetDeveloperModeForProfile(profile, true);
++    auto installer = extensions::UnpackedInstaller::Create(profile);
++    installer->set_be_noisy_on_failure(false);
++    installer->set_completion_callback(base::BindOnce(
++        [](Reply callback, const extensions::Extension* extension,
++           const base::FilePath&, const std::u16string& error) {
++          if (!extension) {
++            return Send(std::move(callback), {}, "Fixture installation failed");
++          }
++          Send(std::move(callback),
++               base::DictValue().Set("id", extension->id()));
++        },
++        std::move(reply)));
++    installer->Load(profile->GetPath()
++                        .DirName()
++                        .AppendASCII("fixtures")
++                        .AppendASCII(kNames[index]));
++    return;
++  }
++  if (op == "probe") {
++    auto data = Snapshot();
++    auto* widget = view->browser_widget();
++    auto* page = view->GetActiveWebContents();
++    NSView* surface = page ? page->GetNativeView().GetNativeNSView() : nil;
++    auto* bar = view->GetLocationBarView();
++    data.Set("pageWindow", static_cast<int>(surface.window.windowNumber));
++    data.Set("sidebarWindow",
++             static_cast<int>(sidebar.view.window.windowNumber));
++    data.Set("viewMatches",
++             BrowserView::GetBrowserViewForNativeWindow(native) == view);
++    data.Set("profileMatches", widget->GetNativeWindowProperty(
++                                   Profile::kProfileKey) == view->GetProfile());
++    data.Set("browserMatches",
++             GlobalBrowserCollection::GetInstance()->FindBrowserWithWindow(
++                 native) == view->browser());
++    data.Set("sameWidget", Guest() && views[owner]->browser_widget() ==
++                                          Guest()->browser_widget());
++    data.Set("locationFocused",
++             bar && bar->Contains(widget->GetFocusManager()->GetFocusedView()));
++    data.Set("key", static_cast<bool>(window.isKeyWindow));
++    return Send(std::move(reply), std::move(data));
++  }
++  if (op == "background") {
++    if (auto* other = views[1 - active].get()) {
++      other->Show();
++      other->Activate();
++    }
++  } else if (op == "closeWindow") {
++    [window performClose:nil];
++  } else if (op == "menuNew") {
++    if (!PerformMenuItem(NSApp.mainMenu, IDC_NEW_TAB)) {
++      return Send(std::move(reply), {}, "New Tab menu item unavailable");
++    }
++  } else if (op == "cmdT" || op == "cmdL" || op == "cmdW") {
++    NSString* key = op == "cmdT" ? @"t" : op == "cmdL" ? @"l" : @"w";
++    unsigned short code = op == "cmdT" ? 17 : op == "cmdL" ? 37 : 13;
++    for (auto type : {NSEventTypeKeyDown, NSEventTypeKeyUp}) {
++      [NSApp
++          sendEvent:[NSEvent keyEventWithType:type
++                                           location:NSZeroPoint
++                                      modifierFlags:NSEventModifierFlagCommand
++                                          timestamp:NSProcessInfo.processInfo
++                                                        .systemUptime
++                                       windowNumber:window.windowNumber
++                                            context:nil
++                                         characters:key
++                        charactersIgnoringModifiers:key
++                                          isARepeat:NO
++                                            keyCode:code]];
++    }
++  } else if (op == "clickWork") {
++    // Measure the actual button. Dispatch a native click instead of calling
++    // the switch method or invoking any DOM handler directly.
++    WKWebView* web = sidebar.view;
++    [web evaluateJavaScript:
++             @"(() => { const r = "
++             @"document.getElementById('work').getBoundingClientRect(); return "
++             @"[r.x+r.width/2,r.y+r.height/2] })()"
++          completionHandler:^(id value, NSError* error) {
++            if (error || ![value isKindOfClass:NSArray.class] ||
++                [value count] != 2 || web.window != window) {
++              return;
++            }
++            NSArray* coords = value;
++            NSPoint point =
++                [web convertPoint:NSMakePoint([coords[0] doubleValue],
++                                              [coords[1] doubleValue])
++                           toView:nil];
++            for (auto type :
++                 {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp}) {
++              [NSApp sendEvent:[NSEvent
++                                   mouseEventWithType:type
++                                             location:point
++                                        modifierFlags:0
++                                            timestamp:NSProcessInfo.processInfo
++                                                          .systemUptime
++                                         windowNumber:window.windowNumber
++                                              context:nil
++                                          eventNumber:0
++                                           clickCount:1
++                                             pressure:1]];
++            }
++          }];
++  } else {
++    return Send(std::move(reply), {}, "Unsupported probe");
++  }
++  Send(std::move(reply));
++}
++
++bool Dispatch(std::string_view json, content::MultiPostReply reply) {
++  auto request = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  if (!request || request->contains("sessionId")) {
++    return false;
++  }
++  constexpr std::string_view prefix = "MultiPost.";
++  auto method = Field(*request, "method");
++  auto id = request->FindInt("id");
++  if (!id || !method.starts_with(prefix)) {
++    return false;
++  }
++  const auto* params = request->FindDict("params");
++  const base::DictValue empty;
++  State().Run(
++      std::string_view(method).substr(prefix.size()), params ? *params : empty,
++      base::BindOnce(
++          [](int id, content::MultiPostReply callback, base::DictValue data,
++             std::string error) {
++            base::DictValue envelope;
++            envelope.Set("id", id);
++            if (error.empty()) {
++              envelope.Set("result", std::move(data));
++            } else {
++              envelope.Set("error", base::DictValue()
++                                        .Set("code", -32000)
++                                        .Set("message", std::move(error)));
++            }
++            std::move(callback).Run(base::WriteJson(envelope).value());
++          },
++          *id, std::move(reply)));
++  return true;
++}
++}  // namespace
++
++void RegisterPipe() {
++  auto* args = base::CommandLine::ForCurrentProcess();
++  if (args->HasSwitch("remote-debugging-pipe") &&
++      !args->HasSwitch("remote-debugging-port") &&
++      args->GetSwitchValuePath("user-data-dir").IsAbsolute() &&
++      args->GetSwitchValuePath("multipost-spaces").IsAbsolute()) {
++    content::SetMultiPostCommand(&Dispatch);
++  }
++}
++
++BrowserView* CreateSpaceView(Browser* browser) {
++  auto& state = State();
++  const int index = state.loading;
++  if (index < 0 || state.views[index] || !browser->is_type_normal() ||
++      browser->profile()->IsOffTheRecord() ||
++      browser->profile()->GetPath().BaseName().value() != kFolders[index]) {
++    return nullptr;
++  }
++  auto* view = new SpaceView(browser);
++  state.views[index] = view->GetAsWeakPtr();
++  if (state.owner < 0) {
++    state.owner = state.active = index;
++    return view;
++  }
++  auto* original = state.views[state.owner].get();
++  view->AttachBrowserWidget(original->browser_widget());
++  view->SetVisible(false);
++  view->SetBoundsRect(original->bounds());
++  original->parent()->AddChildView(std::unique_ptr<BrowserView>(view));
++  // AddedToWidget initializes the new toolbar and writes window properties.
++  // Attaching a background profile must not make it the command target.
++  state.Select(state.active);
++  return view;
++}
++
++BrowserView* FindSpaceView(const BrowserWindowInterface* browser) {
++  for (auto& view : State().views) {
++    if (view && view->browser() == browser) {
++      return view.get();
++    }
++  }
++  return nullptr;
++}
++
++BrowserView* CommandView(BrowserView* view) {
++  auto& state = State();
++  return state.Slot(view) >= 0 && state.Current() ? state.Current() : view;
++}
++
++bool IsForeground(const BrowserView* view) {
++  return State().Slot(view) < 0 || State().Current() == view;
++}
++
++int SidebarWidth(const BrowserView* view) {
++  return State().Slot(view) < 0 ? 0 : kWidth;
++}
++
++bool DetachSpace(BrowserView* view) {
++  auto& state = State();
++  int index = state.Slot(view);
++  if (index < 0) {
++    return false;
++  }
++  view->browser()->tab_strip_model()->RemoveObserver(&state);
++  if (index == state.owner) {
++    [state.sidebar detach];
++    state.sidebar = nil;
++    state.views[index].reset();
++    state.active = state.owner = -1;
++    state.closing = false;
++    return false;
++  }
++  auto host = state.views[state.owner];
++  if (state.Current() == view) {
++    state.Select(state.owner);
++  }
++  state.views[index].reset();
++  view->browser()->GetFeatures().TearDownPreBrowserWindowDestruction();
++  view->parent()->RemoveChildViewT(view).reset();
++  if (state.closing) {
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(
++                       [](base::WeakPtr<BrowserView> primary) {
++                         if (primary) {
++                           primary->Close();
++                         }
++                       },
++                       host));
++  }
++  return true;
++}
++
++void SidebarAction(NSString* action, NSString* profile, NSString* tab) {
++  auto& state = State();
++  const auto method = base::SysNSStringToUTF8(action);
++  if (method == "ready") {
++    return state.Refresh();
++  }
++  if (method != "switchProfile" && method != "openTab" &&
++      method != "activateTab" && method != "closeTab") {
++    return;
++  }
++  base::DictValue params;
++  params.Set("profile", base::SysNSStringToUTF8(profile));
++  if (method != "switchProfile" &&
++      Index(Field(params, "profile")) != state.active) {
++    return;
++  }
++  params.Set("targetId", base::SysNSStringToUTF8(tab));
++  state.Run(method, params,
++            base::BindOnce([](base::DictValue, std::string error) {
++              if (!error.empty()) {
++                [State().sidebar.view
++                    evaluateJavaScript:@"document.getElementById('error')."
++                                       @"textContent='操作未完成，请重试。'"
++                     completionHandler:nil];
++              }
++            }));
++}
++
++}  // namespace multipost
++
++@implementation MPSpacesSidebar
++- (void)mount:(NSWindow*)window file:(NSURL*)file width:(CGFloat)width {
++  self.source = file;
++  WKWebViewConfiguration* config = [[WKWebViewConfiguration alloc] init];
++  config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
++  [config.userContentController addScriptMessageHandler:self name:@"spaces"];
++  NSView* root = window.contentView;
++  NSRect frame = NSMakeRect(0, root.isFlipped ? 38 : 0, width,
++                            MAX(0, NSHeight(root.bounds) - 38));
++  self.view = [[WKWebView alloc] initWithFrame:frame configuration:config];
++  self.view.autoresizingMask = NSViewHeightSizable | NSViewMaxXMargin;
++  self.view.navigationDelegate = self;
++  [root addSubview:self.view];
++  [self.view loadFileURL:file allowingReadAccessToURL:file];
++}
++- (void)detach {
++  [self.view.configuration.userContentController
++      removeScriptMessageHandlerForName:@"spaces"];
++  [self.view removeFromSuperview];
++  self.view = nil;
++}
++- (void)webView:(WKWebView*)webView
++    decidePolicyForNavigationAction:(WKNavigationAction*)action
++                    decisionHandler:
++                        (void (^)(WKNavigationActionPolicy))decisionHandler {
++  const bool allowed = webView == self.view && action.targetFrame.mainFrame &&
++                       [action.request.URL isEqual:self.source];
++  decisionHandler(allowed ? WKNavigationActionPolicyAllow
++                          : WKNavigationActionPolicyCancel);
++}
++- (void)userContentController:(WKUserContentController*)controller
++      didReceiveScriptMessage:(WKScriptMessage*)message {
++  if (message.webView != self.view || !message.frameInfo.mainFrame ||
++      ![message.frameInfo.request.URL isEqual:self.source] ||
++      ![message.body isKindOfClass:NSDictionary.class]) {
++    return;
++  }
++  NSDictionary* command = message.body;
++  for (NSString* key in @[ @"action", @"profile", @"targetId" ]) {
++    if (![command[key] isKindOfClass:NSString.class]) {
++      return;
++    }
++  }
++  multipost::SidebarAction(command[@"action"], command[@"profile"],
++                           command[@"targetId"]);
++}
++@end

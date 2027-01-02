@@ -5,8 +5,9 @@
 set -eux
 
 _root_dir="$(dirname "$(greadlink -f "$0")")"
-_download_cache="$_root_dir/build/download_cache"
-_src_dir="$_root_dir/build/src"
+_build_dir="${MP_BUILD_DIR:-$_root_dir/build}"
+_download_cache="$_build_dir/download_cache"
+_src_dir="$_build_dir/src"
 _main_repo="$_root_dir/../../ungoogled-chromium"
 
 # Clone to get the Chromium Source
