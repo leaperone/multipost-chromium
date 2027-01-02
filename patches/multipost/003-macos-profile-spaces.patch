@@ -1,5 +1,5 @@
-Description: Host two persistent profiles in one opt-in macOS browser window.
-Keep one BrowserView per profile and accept space commands only on the inherited pipe.
+Description: Host persistent profiles in a shared macOS browser window.
+Use one BrowserView per profile and a versioned pipe API with an optional sidebar.
 
 --- a/content/browser/devtools/devtools_pipe_handler.cc
 +++ b/content/browser/devtools/devtools_pipe_handler.cc
@@ -319,7 +319,7 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTIPOST_SPACES_H_
 --- /dev/null
 +++ b/chrome/browser/ui/views/frame/multipost_spaces.mm
-@@ -0,0 +1,820 @@
+@@ -0,0 +1,822 @@
 +// Copyright 2027 The MultiPost Authors
 +// Use of this source code is governed by a BSD-style license.
 +
@@ -489,7 +489,7 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +  return *state;
 +}
 +
-+// The guest is a second client view. Only the first view is the WidgetDelegate.
++// One client view per profile. Only the first is the WidgetDelegate.
 +class SpaceView final : public BrowserView {
 + public:
 +  explicit SpaceView(Browser* browser) : BrowserView(browser) {}
@@ -770,9 +770,9 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +    return Send(std::move(reply), {}, "Unknown action");
 +  }
 +  auto* strip = view->browser()->tab_strip_model();
-+  const auto id = Field(params, "targetId");
++  const auto target_id = Field(params, "targetId");
 +  for (int i = 0; i < strip->count(); ++i) {
-+    if (Target(strip->GetWebContentsAt(i)) != id) {
++    if (Target(strip->GetWebContentsAt(i)) != target_id) {
 +      continue;
 +    }
 +    if (action == "activateTab") {
@@ -1101,6 +1101,8 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +}  // namespace multipost
 +
 +@implementation MPSpacesSidebar
++@synthesize view = _view;
++@synthesize source = _source;
 +- (void)mount:(NSWindow*)window file:(NSURL*)file width:(CGFloat)width {
 +  self.source = file;
 +  WKWebViewConfiguration* config = [[WKWebViewConfiguration alloc] init];
