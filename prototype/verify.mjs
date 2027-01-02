@@ -136,14 +136,18 @@ async function assertIdentity(page, profile) {
 async function probe(profile, number) {
   const p = await waitFor(profile + ' active window', async () => {
     const state = await test('probe');
-    return state.current === profile && state.key && state.pageWindow > 0 && state;
+    return state.current === profile && state.visible && (!state.appActive || state.key) &&
+      state.pageWindow > 0 && state;
   });
   assert(p.sameWidget && p.viewMatches && p.profileMatches && p.browserMatches,
     'Native lookup mismatch ' + JSON.stringify(p));
   assert.equal(p.pageWindow, p.windowNumber);
   assert.equal(p.sidebarWindow, p.windowNumber);
   if (number) assert.equal(p.windowNumber, number);
-  record('NSWindow and active command target', { profile, window: p.windowNumber });
+  record('NSWindow and active command target', {
+    profile, window: p.windowNumber, page: p.pageWindow, sidebar: p.sidebarWindow,
+    key: p.key, appActive: p.appActive,
+  });
   return p.windowNumber;
 }
 
@@ -162,7 +166,8 @@ async function keyboard(number) {
   const before = await current();
   const personal = tabs(before, 'personal').map(t => t.targetId);
   const count = tabs(before, 'work').length;
-  for (const [op, delta] of [['cmdT', 1], ['cmdL', 1], ['cmdW', 0], ['menuNew', 1], ['cmdW', 0]]) {
+  assert.equal((await test('probe')).locationFocused, false);
+  for (const [op, delta] of [['cmdL', 0], ['cmdT', 1], ['cmdW', 0], ['menuNew', 1], ['cmdW', 0]]) {
     await test(op);
     await waitFor(op, async () => {
       const state = await test('probe');
@@ -259,6 +264,8 @@ try {
   assert.equal((await current()).current, 'personal');
   record('ordinary extension denied', denied);
   await close('personal', audit.targetId);
+  // Let Chromium dismiss the debugger notification before capturing the UI.
+  await sleep(5500);
 
   const pages = {};
   const saved = {};

@@ -319,7 +319,7 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTIPOST_SPACES_H_
 --- /dev/null
 +++ b/chrome/browser/ui/views/frame/multipost_spaces.mm
-@@ -0,0 +1,841 @@
+@@ -0,0 +1,906 @@
 +// Copyright 2027 The MultiPost Authors
 +// Use of this source code is governed by a BSD-style license.
 +
@@ -328,6 +328,7 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +#import <Cocoa/Cocoa.h>
 +#import <WebKit/WebKit.h>
 +
++#include <algorithm>
 +#include <array>
 +#include <string>
 +#include <utility>
@@ -345,6 +346,7 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +#include "base/time/time.h"
 +#include "base/values.h"
 +#include "chrome/app/chrome_command_ids.h"
++#import "chrome/browser/app_controller_mac.h"
 +#include "chrome/browser/browser_process.h"
 +#include "chrome/browser/extensions/extension_util.h"
 +#include "chrome/browser/lifetime/browser_shutdown.h"
@@ -365,6 +367,9 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +#include "content/public/browser/web_contents.h"
 +#include "extensions/browser/unpacked_installer.h"
 +#include "extensions/common/extension.h"
++#import "ui/base/cocoa/nsmenu_additions.h"
++#include "ui/base/hit_test.h"
++#include "ui/views/controls/native/native_view_host.h"
 +#include "ui/views/focus/focus_manager.h"
 +#include "url/gurl.h"
 +
@@ -372,7 +377,7 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +    : NSObject <WKNavigationDelegate, WKScriptMessageHandler>
 +@property(nonatomic, strong) WKWebView* view;
 +@property(nonatomic, strong) NSURL* source;
-+- (void)mount:(NSWindow*)window file:(NSURL*)file width:(CGFloat)width;
++- (void)loadFile:(NSURL*)file;
 +- (void)detach;
 +@end
 +
@@ -443,6 +448,15 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +  bool closing = false;
 +  bool refresh_pending = false;
 +  MPSpacesSidebar* __strong sidebar = nil;
++  raw_ptr<views::NativeViewHost> sidebar_host = nullptr;
++
++  void LayoutSidebar(int height) {
++    constexpr int kTitleHeight = 38;
++    if (sidebar_host) {
++      sidebar_host->SetBounds(0, kTitleHeight, kWidth,
++                              std::max(0, height - kTitleHeight));
++    }
++  }
 +
 +  BrowserView* Current() const {
 +    return active < 0 ? nullptr : entries[active].view.get();
@@ -530,6 +544,14 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +                                           active && IsForeground(this));
 +  }
 +
++  int NonClientHitTest(const gfx::Point& point) override {
++    auto& state = State();
++    if (state.sidebar_host && state.sidebar_host->bounds().Contains(point)) {
++      return HTCLIENT;
++    }
++    return CommandView(this)->BrowserView::NonClientHitTest(point);
++  }
++
 +  bool AcceleratorPressed(const ui::Accelerator& accelerator) override {
 +    return IsForeground(this) && BrowserView::AcceleratorPressed(accelerator);
 +  }
@@ -568,6 +590,7 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +  void OnBoundsChanged(const gfx::Rect& previous) override {
 +    BrowserView::OnBoundsChanged(previous);
 +    if (State().Slot(this) == State().owner) {
++      State().LayoutSidebar(height());
 +      for (const auto& entry : State().entries) {
 +        if (entry.view && entry.view.get() != this) {
 +          entry.view->SetBoundsRect(bounds());
@@ -684,9 +707,14 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +  const auto file = SidebarFile();
 +  if (!sidebar && !file.empty()) {
 +    sidebar = [[MPSpacesSidebar alloc] init];
-+    [sidebar mount:view->GetNativeWindow().GetNativeNSWindow()
-+              file:[NSURL fileURLWithPath:base::SysUTF8ToNSString(file.value())]
-+             width:kWidth];
++    [sidebar
++        loadFile:[NSURL fileURLWithPath:base::SysUTF8ToNSString(file.value())]];
++    // BridgedContentView forwards mouse events to a native subview only when
++    // the Views hit test finds a NativeViewHost at the same coordinates.
++    sidebar_host =
++        view->parent()->AddChildView(std::make_unique<views::NativeViewHost>());
++    LayoutSidebar(view->height());
++    sidebar_host->Attach(gfx::NativeView(sidebar.view));
 +  }
 +  Select(active);
 +  if (index == owner) {
@@ -806,12 +834,16 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +  Send(std::move(reply), {}, "Tab not in this profile");
 +}
 +
-+bool PerformMenuItem(NSMenu* menu, int command) {
++bool PerformMenuItem(NSMenu* menu, int command, NSWindow* window) {
 +  for (NSMenuItem* item in menu.itemArray) {
-+    if (item.submenu && PerformMenuItem(item.submenu, command)) {
++    if (item.submenu && PerformMenuItem(item.submenu, command, window)) {
 +      return true;
 +    }
 +    if (item.tag == command && item.action) {
++      if (!window.isKeyWindow) {
++        return [window validateUserInterfaceItem:item] &&
++               [NSApp sendAction:item.action to:window from:item];
++      }
 +      [menu update];
 +      if (!item.enabled) {
 +        return false;
@@ -884,6 +916,8 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +    data.Set("locationFocused",
 +             bar && bar->Contains(widget->GetFocusManager()->GetFocusedView()));
 +    data.Set("key", static_cast<bool>(window.isKeyWindow));
++    data.Set("appActive", static_cast<bool>(NSApp.isActive));
++    data.Set("visible", static_cast<bool>(window.isVisible));
 +    return Send(std::move(reply), std::move(data));
 +  }
 +  if (op == "background") {
@@ -901,25 +935,43 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +  } else if (op == "closeWindow") {
 +    [window performClose:nil];
 +  } else if (op == "menuNew") {
-+    if (!PerformMenuItem(NSApp.mainMenu, IDC_NEW_TAB)) {
++    if (!PerformMenuItem(NSApp.mainMenu, IDC_NEW_TAB, window)) {
 +      return Send(std::move(reply), {}, "New Tab menu item unavailable");
 +    }
 +  } else if (op == "cmdT" || op == "cmdL" || op == "cmdW") {
 +    NSString* key = op == "cmdT" ? @"t" : op == "cmdL" ? @"l" : @"w";
 +    unsigned short code = op == "cmdT" ? 17 : op == "cmdL" ? 37 : 13;
 +    for (auto type : {NSEventTypeKeyDown, NSEventTypeKeyUp}) {
-+      [NSApp
-+          sendEvent:[NSEvent keyEventWithType:type
-+                                           location:NSZeroPoint
-+                                      modifierFlags:NSEventModifierFlagCommand
-+                                          timestamp:NSProcessInfo.processInfo
-+                                                        .systemUptime
-+                                       windowNumber:window.windowNumber
-+                                            context:nil
-+                                         characters:key
-+                        charactersIgnoringModifiers:key
-+                                          isARepeat:NO
-+                                            keyCode:code]];
++      NSEvent* event =
++          [NSEvent keyEventWithType:type
++                                 location:NSZeroPoint
++                            modifierFlags:NSEventModifierFlagCommand
++                                timestamp:NSProcessInfo.processInfo.systemUptime
++                             windowNumber:window.windowNumber
++                                  context:nil
++                               characters:key
++              charactersIgnoringModifiers:key
++                                isARepeat:NO
++                                  keyCode:code];
++      if (window.isKeyWindow) {
++        [NSApp sendEvent:event];
++      } else if (type == NSEventTypeKeyDown) {
++        // The macOS test session can be inactive. Use Chromium's normal
++        // window dispatcher and menu binding with this NSWindow as target.
++        AppController* controller = AppController.sharedController;
++        [controller setMainWindowForTesting:window];
++        BOOL handled = [window performKeyEquivalent:event];
++        if (!handled) {
++          NSMenuItem* item =
++              [NSApp.mainMenu cr_menuItemForKeyEquivalentEvent:event];
++          handled = item && [window validateUserInterfaceItem:item] &&
++                    [NSApp sendAction:item.action to:window from:item];
++        }
++        [controller setMainWindowForTesting:nil];
++        if (!handled) {
++          return Send(std::move(reply), {}, "Window rejected shortcut");
++        }
++      }
 +    }
 +  } else if (op == "clickSidebar") {
 +    auto x = params.FindDouble("x");
@@ -933,17 +985,30 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +        convertPoint:NSMakePoint(*x,
 +                                 web.isFlipped ? *y : NSHeight(web.bounds) - *y)
 +              toView:nil];
++    NSView* root = window.contentView;
++    NSView* hit = [root hitTest:[root.superview convertPoint:point
++                                                    fromView:nil]];
++    if (!hit || (hit != web && ![hit isDescendantOf:web])) {
++      return Send(std::move(reply), {}, "Point does not hit the sidebar");
++    }
 +    for (auto type : {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp}) {
-+      [NSApp sendEvent:[NSEvent mouseEventWithType:type
-+                                          location:point
-+                                     modifierFlags:0
-+                                         timestamp:NSProcessInfo.processInfo
-+                                                       .systemUptime
-+                                      windowNumber:window.windowNumber
-+                                           context:nil
-+                                       eventNumber:0
-+                                        clickCount:1
-+                                          pressure:1]];
++      NSEvent* event =
++          [NSEvent mouseEventWithType:type
++                             location:point
++                        modifierFlags:0
++                            timestamp:NSProcessInfo.processInfo.systemUptime
++                         windowNumber:window.windowNumber
++                              context:nil
++                          eventNumber:0
++                           clickCount:1
++                             pressure:1];
++      if (window.isKeyWindow) {
++        [NSApp sendEvent:event];
++      } else if (type == NSEventTypeLeftMouseDown) {
++        [hit mouseDown:event];
++      } else {
++        [hit mouseUp:event];
++      }
 +    }
 +  } else {
 +    return Send(std::move(reply), {}, "Unsupported probe");
@@ -1068,6 +1133,11 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +  }
 +  view->browser()->tab_strip_model()->RemoveObserver(&state);
 +  if (index == state.owner) {
++    if (auto* host = state.sidebar_host.get()) {
++      state.sidebar_host = nullptr;
++      host->Detach();
++      host->parent()->RemoveChildViewT(host).reset();
++    }
 +    [state.sidebar detach];
 +    state.sidebar = nil;
 +    state.entries[index].view.reset();
@@ -1122,18 +1192,13 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +@implementation MPSpacesSidebar
 +@synthesize view = _view;
 +@synthesize source = _source;
-+- (void)mount:(NSWindow*)window file:(NSURL*)file width:(CGFloat)width {
++- (void)loadFile:(NSURL*)file {
 +  self.source = file;
 +  WKWebViewConfiguration* config = [[WKWebViewConfiguration alloc] init];
 +  config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
 +  [config.userContentController addScriptMessageHandler:self name:@"spaces"];
-+  NSView* root = window.contentView;
-+  NSRect frame = NSMakeRect(0, root.isFlipped ? 38 : 0, width,
-+                            MAX(0, NSHeight(root.bounds) - 38));
-+  self.view = [[WKWebView alloc] initWithFrame:frame configuration:config];
-+  self.view.autoresizingMask = NSViewHeightSizable | NSViewMaxXMargin;
++  self.view = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
 +  self.view.navigationDelegate = self;
-+  [root addSubview:self.view];
 +  [self.view loadFileURL:file allowingReadAccessToURL:file];
 +}
 +- (void)detach {
