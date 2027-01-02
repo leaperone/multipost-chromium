@@ -319,7 +319,7 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTIPOST_SPACES_H_
 --- /dev/null
 +++ b/chrome/browser/ui/views/frame/multipost_spaces.mm
-@@ -0,0 +1,822 @@
+@@ -0,0 +1,841 @@
 +// Copyright 2027 The MultiPost Authors
 +// Use of this source code is governed by a BSD-style license.
 +
@@ -347,6 +347,7 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +#include "chrome/app/chrome_command_ids.h"
 +#include "chrome/browser/browser_process.h"
 +#include "chrome/browser/extensions/extension_util.h"
++#include "chrome/browser/lifetime/browser_shutdown.h"
 +#include "chrome/browser/profiles/profile.h"
 +#include "chrome/browser/profiles/profile_manager.h"
 +#include "chrome/browser/sessions/session_restore.h"
@@ -538,6 +539,16 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +      browser()->OnWindowClosing();
 +      return;
 +    }
++    // BrowserCloseManager can delete the owner synchronously after Close().
++    // Its enumerator skips Browsers destroyed during iteration. Release every
++    // borrower while the Widget and its FrameView can still service layout.
++    if (browser_shutdown::ShouldIgnoreUnloadHandlers()) {
++      for (auto& entry : State().entries) {
++        if (entry.view && entry.view.get() != this) {
++          entry.view->browser()->SynchronouslyDestroyBrowser();
++        }
++      }
++    }
 +    BrowserView::Close();
 +  }
 +
@@ -678,6 +689,13 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +             width:kWidth];
 +  }
 +  Select(active);
++  if (index == owner) {
++    // A pipe launch has no initial application window. Activate just the
++    // first window, never a background profile loaded into the same Widget.
++    NSWindow* window = view->GetNativeWindow().GetNativeNSWindow();
++    [window makeKeyAndOrderFront:nil];
++    [NSApp activateIgnoringOtherApps:YES];
++  }
 +  Send(std::move(reply), Snapshot());
 +}
 +
@@ -1063,6 +1081,7 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +    state.Select(state.owner);
 +  }
 +  state.entries[index].view.reset();
++  view->browser_widget()->GetFocusManager()->UnregisterAccelerators(view);
 +  view->browser()->GetFeatures().TearDownPreBrowserWindowDestruction();
 +  view->parent()->RemoveChildViewT(view).reset();
 +  state.Refresh();
