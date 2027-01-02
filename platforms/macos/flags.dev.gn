@@ -6,3 +6,5 @@ v8_symbol_level = 0
 dcheck_always_on = false
 use_thin_lto = false
 enable_dsyms = false
+# The lite archive omits native esbuild. Use the same TypeScript path as release.
+devtools_skip_typecheck = false
