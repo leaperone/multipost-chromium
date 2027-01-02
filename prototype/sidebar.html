@@ -68,7 +68,6 @@
       const r = button.getBoundingClientRect();
       points[button.dataset.id] = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
     }
-    window.webkit.messageHandlers.spaces.postMessage({ action: 'geometry', points });
     const tabs = find('tabs');
     const previousFocus = document.activeElement?.dataset.key;
     const rows = new Map([...tabs.children].map(row => [row.dataset.id, row]));
@@ -90,6 +89,7 @@
       if (tabs.children[index] !== row) tabs.insertBefore(row, tabs.children[index] || null);
     }
     for (const row of rows.values()) row.remove();
+    window.webkit.messageHandlers.spaces.postMessage({ action: 'geometry', current, points });
     if (previousFocus && document.activeElement === document.body) {
       ([...tabs.querySelectorAll('button')].find(b => b.dataset.key === previousFocus)
         || tabs.querySelector('[aria-current=true]') || find('new')).focus();

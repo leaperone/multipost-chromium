@@ -154,7 +154,9 @@ async function probe(profile, number) {
 
 async function screenshot(profile, number) {
   await probe(profile, number);
-  await sleep(650);
+  await waitFor('rendered sidebar for ' + profile,
+    () => app.live.rendered === profile && app.live.points[profile]);
+  await sleep(300);
   const path = join(evidence, profile + '.png');
   execFileSync('/usr/sbin/screencapture', ['-x', '-o', '-l' + number, path]);
   const image = readFileSync(path);
@@ -252,7 +254,7 @@ async function withoutSidebar() {
   await shutdown();
 }
 
-async function restore() {
+async function restore(capture = false) {
   const state = await launch();
   for (const profile of ids) {
     await select(profile);
@@ -264,7 +266,8 @@ async function restore() {
     const home = restored.find(t => t.url === origin + '/');
     await activate(profile, home.targetId);
     await assertIdentity(await attach(profile, home.targetId), profile);
-    await probe(profile, state.windowNumber);
+    if (capture) await screenshot(profile, state.windowNumber);
+    else await probe(profile, state.windowNumber);
     record('restored without reinstalling or logging in', { profile, tabs: restored.length });
   }
 }
@@ -288,8 +291,6 @@ try {
   assert.equal((await current()).current, 'personal');
   record('ordinary extension denied', denied);
   await close('personal', audit.targetId);
-  // Let Chromium dismiss the debugger notification before capturing the UI.
-  await sleep(5500);
 
   const pages = {};
   const saved = {};
@@ -317,7 +318,6 @@ try {
   await select('personal');
   const number = await probe('personal');
   assert.deepEqual(await assertIdentity(pages.personal, 'personal'), saved.personal);
-  await screenshot('personal', number);
   const point = await waitFor('sidebar work coordinates', () => app.live.points.work);
   const clicks = app.live.actions;
   await test('clickSidebar', point);
@@ -328,7 +328,6 @@ try {
   await probe('work', number);
   record('background Show and Activate preserved selection', true);
   assert.deepEqual(await assertIdentity(pages.work, 'work'), saved.work);
-  await screenshot('work', number);
   await keyboard(number);
   await activate('work', pages.work.targetId);
   assert.deepEqual(await assertIdentity(pages.work, 'work'), saved.work);
@@ -337,7 +336,9 @@ try {
   record('form, scroll position and JS nonce retained', true);
   await select('work');
   await shutdown();
-  await restore();
+  // Capture the restored accounts and extensions on the same new window.
+  // WebKit can drop the backing surface of a long-occluded window on macOS.
+  await restore(true);
   await test('closeWindow');
   await waitFor('work window closed', async () =>
     app.exited || (await current()).profiles.length === 0);

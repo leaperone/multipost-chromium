@@ -205,6 +205,19 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
  }
 
  gfx::Rect BrowserFrameViewMac::GetWindowBoundsForClientBounds(
+@@ -498,6 +501,12 @@
+     LayoutWindowControlsOverlay();
+   }
+   LayoutSuperclass<BrowserFrameView>(this);
++  // FrameView lays out only its own ClientView. A visible sibling also
++  // needs a layout pass when its tab strip or toolbar changes.
++  auto* active = multipost::CommandView(GetBrowserView());
++  if (active && active != GetBrowserView()) {
++    active->SetBoundsRect(GetBrowserView()->bounds());
++  }
+ }
+
+ ///////////////////////////////////////////////////////////////////////////////
 --- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
 +++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
 @@ -6,6 +6,7 @@
@@ -319,14 +332,13 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTIPOST_SPACES_H_
 --- /dev/null
 +++ b/chrome/browser/ui/views/frame/multipost_spaces.mm
-@@ -0,0 +1,928 @@
+@@ -0,0 +1,923 @@
 +// Copyright 2027 The MultiPost Authors
 +// Use of this source code is governed by a BSD-style license.
 +
 +#include "chrome/browser/ui/views/frame/multipost_spaces.h"
 +
 +#import <Cocoa/Cocoa.h>
-+#import <QuartzCore/QuartzCore.h>
 +#import <WebKit/WebKit.h>
 +
 +#include <algorithm>
@@ -1216,10 +1228,6 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +  config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
 +  [config.userContentController addScriptMessageHandler:self name:@"spaces"];
 +  self.view = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
-+  // Chromium reorders native subviews as tabs attach. Keep this view above
-+  // the full-window compositor layer inside the reserved sidebar rectangle.
-+  self.view.wantsLayer = YES;
-+  self.view.layer.zPosition = 1;
 +  self.view.navigationDelegate = self;
 +  [self.view loadFileURL:file allowingReadAccessToURL:file];
 +}

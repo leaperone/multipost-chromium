@@ -153,6 +153,7 @@ export async function start(name, test = false, { withSidebar = true, profiles =
       }
       if (test && message.action === 'geometry') {
         live.points = message.points;
+        live.rendered = message.current;
         return;
       }
       const request = sidebarCommand(message, live.state);
