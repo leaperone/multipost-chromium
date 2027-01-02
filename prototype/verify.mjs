@@ -143,6 +143,7 @@ async function probe(profile, number) {
     'Native lookup mismatch ' + JSON.stringify(p));
   assert.equal(p.pageWindow, p.windowNumber);
   assert.equal(p.sidebarWindow, p.windowNumber);
+  assert(p.sidebarWidth > 0 && p.sidebarWidth === p.clientInset);
   if (number) assert.equal(p.windowNumber, number);
   record('NSWindow and active command target', {
     profile, window: p.windowNumber, page: p.pageWindow, sidebar: p.sidebarWindow,
@@ -221,6 +222,7 @@ async function withoutSidebar() {
   await select('work');
   const state = await test('probe');
   assert.equal(state.sidebarWidth, 0);
+  assert.equal(state.clientInset, 0);
   assert.equal(state.sidebarWindow, 0);
   assert.equal(state.current, 'work');
   await assert.rejects(command('postSidebarMessage', { message: {} }), /Sidebar unavailable/);

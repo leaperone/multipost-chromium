@@ -319,7 +319,7 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTIPOST_SPACES_H_
 --- /dev/null
 +++ b/chrome/browser/ui/views/frame/multipost_spaces.mm
-@@ -0,0 +1,906 @@
+@@ -0,0 +1,922 @@
 +// Copyright 2027 The MultiPost Authors
 +// Use of this source code is governed by a BSD-style license.
 +
@@ -713,8 +713,8 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +    // the Views hit test finds a NativeViewHost at the same coordinates.
 +    sidebar_host =
 +        view->parent()->AddChildView(std::make_unique<views::NativeViewHost>());
-+    LayoutSidebar(view->height());
 +    sidebar_host->Attach(gfx::NativeView(sidebar.view));
++    LayoutSidebar(view->height());
 +  }
 +  Select(active);
 +  if (index == owner) {
@@ -912,7 +912,8 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +      }
 +    }
 +    data.Set("sameWidget", shared);
-+    data.Set("sidebarWidth", SidebarWidth(view));
++    data.Set("sidebarWidth", static_cast<int>(NSWidth(sidebar.view.bounds)));
++    data.Set("clientInset", view->x());
 +    data.Set("locationFocused",
 +             bar && bar->Contains(widget->GetFocusManager()->GetFocusedView()));
 +    data.Set("key", static_cast<bool>(window.isKeyWindow));
@@ -960,6 +961,20 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +        // window dispatcher and menu binding with this NSWindow as target.
 +        AppController* controller = AppController.sharedController;
 +        [controller setMainWindowForTesting:window];
++        [controller updateMenuItemKeyEquivalents];
++        NSMenu* file = [NSApp.mainMenu itemWithTag:IDC_FILE_MENU].submenu;
++        NSMenuItem* binding = nil;
++        for (NSMenuItem* item in file.itemArray) {
++          if ([item.keyEquivalent isEqualToString:key] &&
++              item.keyEquivalentModifierMask == NSEventModifierFlagCommand) {
++            binding = item;
++            break;
++          }
++        }
++        // Without a key window, AppKit validates against the app delegate
++        // instead of the browser. Scope the real menu item to this window.
++        id previous_target = binding.target;
++        binding.target = window;
 +        BOOL handled = [window performKeyEquivalent:event];
 +        if (!handled) {
 +          NSMenuItem* item =
@@ -967,6 +982,7 @@ Use one BrowserView per profile and a versioned pipe API with an optional sideba
 +          handled = item && [window validateUserInterfaceItem:item] &&
 +                    [NSApp sendAction:item.action to:window from:item];
 +        }
++        binding.target = previous_target;
 +        [controller setMainWindowForTesting:nil];
 +        if (!handled) {
 +          return Send(std::move(reply), {}, "Window rejected shortcut");
