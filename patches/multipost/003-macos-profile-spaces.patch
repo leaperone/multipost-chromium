@@ -34,7 +34,7 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +  if (browser_target_ && mode_ == ProtocolMode::kASCIIZ && g_multipost_command) {
 +    const auto json = base::as_string_view(message);
 +    if (json.find("MultiPost.") != std::string_view::npos &&
-+        g_multipost_command(json, base::BindOnce(
++        g_multipost_command(json, base::BindRepeating(
 +            [](base::WeakPtr<DevToolsPipeHandler> pipe, std::string response) {
 +              if (pipe && pipe->pipe_writer_) {
 +                pipe->pipe_writer_->Write(base::as_byte_span(response));
@@ -287,8 +287,8 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +namespace content {
 +
 +// The browser registers its handler only when it starts the inherited pipe.
-+using MultiPostReply = base::OnceCallback<void(std::string)>;
-+using MultiPostCommand = bool (*)(std::string_view, MultiPostReply);
++using MultiPostSink = base::RepeatingCallback<void(std::string)>;
++using MultiPostCommand = bool (*)(std::string_view, MultiPostSink);
 +CONTENT_EXPORT void SetMultiPostCommand(MultiPostCommand command);
 +
 +}  // namespace content
@@ -319,7 +319,7 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTIPOST_SPACES_H_
 --- /dev/null
 +++ b/chrome/browser/ui/views/frame/multipost_spaces.mm
-@@ -0,0 +1,731 @@
+@@ -0,0 +1,820 @@
 +// Copyright 2027 The MultiPost Authors
 +// Use of this source code is governed by a BSD-style license.
 +
@@ -338,8 +338,11 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +#include "base/json/json_writer.h"
 +#include "base/memory/weak_ptr.h"
 +#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
 +#include "base/strings/sys_string_conversions.h"
 +#include "base/task/single_thread_task_runner.h"
++#include "base/time/time.h"
 +#include "base/values.h"
 +#include "chrome/app/chrome_command_ids.h"
 +#include "chrome/browser/browser_process.h"
@@ -375,11 +378,31 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +namespace multipost {
 +namespace {
 +constexpr int kWidth = 224;
-+constexpr std::array<const char*, 2> kNames = {"personal", "work"};
-+constexpr std::array<const char*, 2> kFolders = {"Default", "Profile 1"};
++constexpr int kMaxProfiles = 8;
++constexpr size_t kSidebarLimit = 64 * 1024;
 +
-+int Index(std::string_view name) {
-+  return name == kNames[0] ? 0 : name == kNames[1] ? 1 : -1;
++bool ValidId(std::string_view id) {
++  if (id.empty() || id.size() > 48) {
++    return false;
++  }
++  for (char c : id) {
++    if (!base::IsAsciiAlpha(c) && !base::IsAsciiDigit(c) && c != '-' &&
++        c != '_') {
++      return false;
++    }
++  }
++  return true;
++}
++
++// Encode bytes so differently cased IDs cannot alias on a case-insensitive
++// disk.
++std::string Folder(std::string_view id) {
++  return "MultiPost-" + base::HexEncode(id);
++}
++
++base::FilePath SidebarFile() {
++  return base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(
++      "multipost-spaces");
 +}
 +
 +std::string Field(const base::DictValue& dict, std::string_view key) {
@@ -388,7 +411,8 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +}
 +
 +std::string Target(content::WebContents* contents) {
-+  return content::DevToolsAgentHost::GetOrCreateFor(contents)->GetId();
++  auto target = content::DevToolsAgentHost::GetOrCreateFor(contents);
++  return target ? target->GetId() : std::string();
 +}
 +
 +using Reply = base::OnceCallback<void(base::DictValue, std::string)>;
@@ -398,7 +422,20 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +}
 +
 +struct Spaces : TabStripModelObserver {
-+  std::array<base::WeakPtr<BrowserView>, 2> views;
++  struct Entry {
++    std::string id;
++    base::WeakPtr<BrowserView> view;
++  };
++  std::array<Entry, kMaxProfiles> entries;
++  content::MultiPostSink events;
++  int Index(std::string_view id) const {
++    for (int i = 0; i < kMaxProfiles; ++i) {
++      if (entries[i].view && entries[i].id == id) {
++        return i;
++      }
++    }
++    return -1;
++  }
 +  int active = -1;
 +  int owner = -1;
 +  int loading = -1;
@@ -407,16 +444,21 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +  MPSpacesSidebar* __strong sidebar = nil;
 +
 +  BrowserView* Current() const {
-+    return active < 0 ? nullptr : views[active].get();
++    return active < 0 ? nullptr : entries[active].view.get();
 +  }
 +
 +  BrowserView* Guest() const {
-+    return owner < 0 ? nullptr : views[1 - owner].get();
++    for (int i = 0; i < kMaxProfiles; ++i) {
++      if (i != owner && entries[i].view) {
++        return entries[i].view.get();
++      }
++    }
++    return nullptr;
 +  }
 +
 +  int Slot(const BrowserView* view) const {
-+    for (int i : {0, 1}) {
-+      if (view && views[i].get() == view) {
++    for (int i = 0; i < kMaxProfiles; ++i) {
++      if (view && entries[i].view.get() == view) {
 +        return i;
 +      }
 +    }
@@ -433,6 +475,7 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +    Refresh();
 +  }
 +
++  void Emit(std::string_view method, base::DictValue data);
 +  void Refresh();
 +  void Select(int index);
 +  void Loaded(int index, Reply reply, Profile* profile);
@@ -491,7 +534,7 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +  }
 +
 +  void Close() override {
-+    if (State().Guest() == this) {
++    if (State().Slot(this) != State().owner) {
 +      browser()->OnWindowClosing();
 +      return;
 +    }
@@ -513,14 +556,18 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 + protected:
 +  void OnBoundsChanged(const gfx::Rect& previous) override {
 +    BrowserView::OnBoundsChanged(previous);
-+    if (auto* guest = State().Guest(); guest && guest != this) {
-+      guest->SetBoundsRect(bounds());
++    if (State().Slot(this) == State().owner) {
++      for (const auto& entry : State().entries) {
++        if (entry.view && entry.view.get() != this) {
++          entry.view->SetBoundsRect(bounds());
++        }
++      }
 +    }
 +  }
 +};
 +
 +void Spaces::Select(int index) {
-+  auto* next = views[index].get();
++  auto* next = entries[index].view.get();
 +  auto* previous = Current();
 +  auto* widget = next->browser_widget();
 +  if (previous && previous != next) {
@@ -536,6 +583,7 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +  next->InvalidateLayout();
 +  next->browser()->DidBecomeActive();
 +  if (previous != next) {
++    next->browser()->OnWindowDidShow();
 +    next->OnWidgetActivationChanged(widget, widget->IsActive());
 +    if (auto* page = next->GetActiveWebContents()) {
 +      page->Focus();
@@ -548,8 +596,8 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +base::DictValue Spaces::Snapshot() {
 +  base::DictValue result;
 +  base::ListValue profiles;
-+  for (int i : {0, 1}) {
-+    auto* view = views[i].get();
++  for (int i = 0; i < kMaxProfiles; ++i) {
++    auto* view = entries[i].view.get();
 +    if (!view || view->browser()->IsDeleteScheduled()) {
 +      continue;
 +    }
@@ -564,37 +612,43 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +                      .Set("active", n == strip->active_index()));
 +    }
 +    profiles.Append(base::DictValue()
-+                        .Set("id", kNames[i])
++                        .Set("id", entries[i].id)
 +                        .Set("browserContextId", view->GetProfile()->UniqueId())
 +                        .Set("tabs", std::move(tabs)));
 +  }
 +  result.Set("profiles", std::move(profiles));
 +  if (auto* view = Current()) {
-+    result.Set("current", kNames[active]);
++    result.Set("current", entries[active].id);
 +    NSWindow* window = view->GetNativeWindow().GetNativeNSWindow();
 +    result.Set("windowNumber", static_cast<int>(window.windowNumber));
 +  }
 +  return result;
 +}
 +
++void Spaces::Emit(std::string_view method, base::DictValue data) {
++  if (!events) {
++    return;
++  }
++  base::DictValue event;
++  event.Set("method", method);
++  event.Set("params", std::move(data));
++  events.Run(base::WriteJson(event).value());
++}
++
 +void Spaces::Refresh() {
-+  if (!sidebar || refresh_pending) {
++  if (!events || refresh_pending) {
 +    return;
 +  }
 +  refresh_pending = true;
-+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
 +      FROM_HERE, base::BindOnce([] {
 +        auto& state = State();
 +        state.refresh_pending = false;
-+        if (!state.sidebar || !state.Current() || state.closing) {
-+          return;
++        if (state.events && state.loading < 0) {
++          state.Emit("MultiPost.stateChanged", state.Snapshot());
 +        }
-+        if (auto json = base::WriteJson(state.Snapshot())) {
-+          [state.sidebar.view evaluateJavaScript:base::SysUTF8ToNSString(
-+                                                     "render(" + *json + ")")
-+                               completionHandler:nil];
-+        }
-+      }));
++      }),
++      base::Milliseconds(25));
 +}
 +
 +void Spaces::Loaded(int index, Reply reply, Profile* profile) {
@@ -610,16 +664,14 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +          SessionRestore::ALWAYS_CREATE_TABBED_BROWSER,
 +      StartupTabs());
 +  loading = -1;
-+  auto* view = views[index].get();
++  auto* view = entries[index].view.get();
 +  if (!view) {
 +    return Send(std::move(reply), {}, "Window creation failed");
 +  }
 +  auto* strip = view->browser()->tab_strip_model();
 +  strip->AddObserver(this);
-+  if (!sidebar) {
-+    const auto file =
-+        base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(
-+            "multipost-spaces");
++  const auto file = SidebarFile();
++  if (!sidebar && !file.empty()) {
 +    sidebar = [[MPSpacesSidebar alloc] init];
 +    [sidebar mount:view->GetNativeWindow().GetNativeNSWindow()
 +              file:[NSURL fileURLWithPath:base::SysUTF8ToNSString(file.value())]
@@ -632,6 +684,26 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +void Spaces::Run(std::string_view action,
 +                 const base::DictValue& params,
 +                 Reply reply) {
++  if (action == "postSidebarMessage") {
++    const auto* message = params.FindDict("message");
++    if (!sidebar) {
++      return Send(std::move(reply), {}, "Sidebar unavailable");
++    }
++    if (!message) {
++      return Send(std::move(reply), {}, "Invalid sidebar message");
++    }
++    const auto data = base::WriteJson(*message);
++    if (!data || data->size() > kSidebarLimit) {
++      return Send(std::move(reply), {}, "Invalid sidebar message");
++    }
++    [sidebar.view
++        callAsyncJavaScript:@"window.postMessage(JSON.parse(payload), '*')"
++                  arguments:@{@"payload" : base::SysUTF8ToNSString(*data)}
++                    inFrame:nil
++             inContentWorld:WKContentWorld.pageWorld
++          completionHandler:nil];
++    return Send(std::move(reply));
++  }
 +  if (closing || loading >= 0) {
 +    return Send(std::move(reply), {}, "Window busy");
 +  }
@@ -643,26 +715,35 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +    return Test(params, std::move(reply));
 +  }
 +
-+  const int index = Index(Field(params, "profile"));
-+  if (index < 0) {
-+    return Send(std::move(reply), {}, "Unknown profile");
++  const auto id = Field(params, "profile");
++  if (!ValidId(id)) {
++    return Send(std::move(reply), {}, "Invalid profile ID");
 +  }
-+  auto* view = views[index].get();
++  int index = Index(id);
 +  if (action == "ensureProfile") {
-+    if (view) {
++    if (index >= 0) {
 +      return Send(std::move(reply), Snapshot());
 +    }
++    index = 0;
++    while (index < kMaxProfiles && entries[index].view) {
++      ++index;
++    }
++    if (index == kMaxProfiles) {
++      return Send(std::move(reply), {}, "Profile limit reached");
++    }
++    entries[index].id = id;
 +    auto* manager = g_browser_process->profile_manager();
 +    if (!manager) {
 +      return Send(std::move(reply), {}, "Profiles unavailable");
 +    }
 +    loading = index;
 +    manager->CreateProfileAsync(
-+        manager->user_data_dir().AppendASCII(kFolders[index]),
++        manager->user_data_dir().AppendASCII(Folder(id)),
 +        base::BindOnce(&Spaces::Loaded, base::Unretained(this), index,
 +                       std::move(reply)));
 +    return;
 +  }
++  auto* view = index < 0 ? nullptr : entries[index].view.get();
 +  if (!view || view->browser()->IsDeleteScheduled()) {
 +    return Send(std::move(reply), {}, "Profile not open");
 +  }
@@ -735,10 +816,10 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +  NSWindow* window = native.GetNativeNSWindow();
 +  if (op == "installFixture") {
 +    const int index = Index(Field(params, "profile"));
-+    if (index < 0 || !views[index]) {
++    if (index < 0 || !entries[index].view) {
 +      return Send(std::move(reply), {}, "Unknown fixture");
 +    }
-+    auto* profile = views[index]->GetProfile();
++    auto* profile = entries[index].view->GetProfile();
 +    extensions::util::SetDeveloperModeForProfile(profile, true);
 +    auto installer = extensions::UnpackedInstaller::Create(profile);
 +    installer->set_be_noisy_on_failure(false);
@@ -755,7 +836,7 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +    installer->Load(profile->GetPath()
 +                        .DirName()
 +                        .AppendASCII("fixtures")
-+                        .AppendASCII(kNames[index]));
++                        .AppendASCII(entries[index].id));
 +    return;
 +  }
 +  if (op == "probe") {
@@ -774,17 +855,30 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +    data.Set("browserMatches",
 +             GlobalBrowserCollection::GetInstance()->FindBrowserWithWindow(
 +                 native) == view->browser());
-+    data.Set("sameWidget", Guest() && views[owner]->browser_widget() ==
-+                                          Guest()->browser_widget());
++    bool shared = Guest() != nullptr;
++    for (const auto& entry : entries) {
++      if (entry.view && entry.view->browser_widget() != widget) {
++        shared = false;
++      }
++    }
++    data.Set("sameWidget", shared);
++    data.Set("sidebarWidth", SidebarWidth(view));
 +    data.Set("locationFocused",
 +             bar && bar->Contains(widget->GetFocusManager()->GetFocusedView()));
 +    data.Set("key", static_cast<bool>(window.isKeyWindow));
 +    return Send(std::move(reply), std::move(data));
 +  }
 +  if (op == "background") {
-+    if (auto* other = views[1 - active].get()) {
-+      other->Show();
-+      other->Activate();
++    for (const auto& entry : entries) {
++      if (entry.view && entry.view.get() != view) {
++        entry.view->Show();
++        entry.view->Activate();
++      }
++    }
++  } else if (op == "moveFirstToLast") {
++    auto* strip = view->browser()->tab_strip_model();
++    if (strip->count() > 1) {
++      strip->MoveWebContentsAt(0, strip->count() - 1, false);
 +    }
 +  } else if (op == "closeWindow") {
 +    [window performClose:nil];
@@ -809,46 +903,37 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +                                          isARepeat:NO
 +                                            keyCode:code]];
 +    }
-+  } else if (op == "clickWork") {
-+    // Measure the actual button. Dispatch a native click instead of calling
-+    // the switch method or invoking any DOM handler directly.
++  } else if (op == "clickSidebar") {
++    auto x = params.FindDouble("x");
++    auto y = params.FindDouble("y");
 +    WKWebView* web = sidebar.view;
-+    [web evaluateJavaScript:
-+             @"(() => { const r = "
-+             @"document.getElementById('work').getBoundingClientRect(); return "
-+             @"[r.x+r.width/2,r.y+r.height/2] })()"
-+          completionHandler:^(id value, NSError* error) {
-+            if (error || ![value isKindOfClass:NSArray.class] ||
-+                [value count] != 2 || web.window != window) {
-+              return;
-+            }
-+            NSArray* coords = value;
-+            NSPoint point =
-+                [web convertPoint:NSMakePoint([coords[0] doubleValue],
-+                                              [coords[1] doubleValue])
-+                           toView:nil];
-+            for (auto type :
-+                 {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp}) {
-+              [NSApp sendEvent:[NSEvent
-+                                   mouseEventWithType:type
-+                                             location:point
-+                                        modifierFlags:0
-+                                            timestamp:NSProcessInfo.processInfo
-+                                                          .systemUptime
-+                                         windowNumber:window.windowNumber
-+                                              context:nil
-+                                          eventNumber:0
-+                                           clickCount:1
-+                                             pressure:1]];
-+            }
-+          }];
++    if (!web || web.window != window || !x || !y ||
++        !NSPointInRect(NSMakePoint(*x, *y), web.bounds)) {
++      return Send(std::move(reply), {}, "Invalid sidebar point");
++    }
++    NSPoint point = [web
++        convertPoint:NSMakePoint(*x,
++                                 web.isFlipped ? *y : NSHeight(web.bounds) - *y)
++              toView:nil];
++    for (auto type : {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp}) {
++      [NSApp sendEvent:[NSEvent mouseEventWithType:type
++                                          location:point
++                                     modifierFlags:0
++                                         timestamp:NSProcessInfo.processInfo
++                                                       .systemUptime
++                                      windowNumber:window.windowNumber
++                                           context:nil
++                                       eventNumber:0
++                                        clickCount:1
++                                          pressure:1]];
++    }
 +  } else {
 +    return Send(std::move(reply), {}, "Unsupported probe");
 +  }
 +  Send(std::move(reply));
 +}
 +
-+bool Dispatch(std::string_view json, content::MultiPostReply reply) {
++bool Dispatch(std::string_view json, content::MultiPostSink reply) {
 +  auto request = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
 +  if (!request || request->contains("sessionId")) {
 +    return false;
@@ -861,23 +946,38 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +  }
 +  const auto* params = request->FindDict("params");
 +  const base::DictValue empty;
-+  State().Run(
-+      std::string_view(method).substr(prefix.size()), params ? *params : empty,
-+      base::BindOnce(
-+          [](int id, content::MultiPostReply callback, base::DictValue data,
-+             std::string error) {
-+            base::DictValue envelope;
-+            envelope.Set("id", id);
-+            if (error.empty()) {
-+              envelope.Set("result", std::move(data));
-+            } else {
-+              envelope.Set("error", base::DictValue()
-+                                        .Set("code", -32000)
-+                                        .Set("message", std::move(error)));
-+            }
-+            std::move(callback).Run(base::WriteJson(envelope).value());
-+          },
-+          *id, std::move(reply)));
++  auto name = std::string_view(method).substr(prefix.size());
++  const auto& args = params ? *params : empty;
++  auto respond = base::BindOnce(
++      [](int id, content::MultiPostSink callback, base::DictValue data,
++         std::string error) {
++        base::DictValue envelope;
++        envelope.Set("id", id);
++        if (error.empty()) {
++          envelope.Set("result", std::move(data));
++        } else {
++          envelope.Set("error", base::DictValue()
++                                    .Set("code", -32000)
++                                    .Set("message", std::move(error)));
++        }
++        std::move(callback).Run(base::WriteJson(envelope).value());
++      },
++      *id, reply);
++  if (name == "getVersion") {
++    Send(std::move(respond), base::DictValue()
++                                 .Set("apiVersion", 1)
++                                 .Set("maxProfiles", kMaxProfiles));
++  } else if (name == "subscribe") {
++    auto enabled = args.FindBool("enabled");
++    if (!enabled) {
++      Send(std::move(respond), {}, "Expected boolean enabled");
++    } else {
++      State().events = *enabled ? reply : content::MultiPostSink();
++      Send(std::move(respond), State().Snapshot());
++    }
++  } else {
++    State().Run(name, args, std::move(respond));
++  }
 +  return true;
 +}
 +}  // namespace
@@ -887,7 +987,8 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +  if (args->HasSwitch("remote-debugging-pipe") &&
 +      !args->HasSwitch("remote-debugging-port") &&
 +      args->GetSwitchValuePath("user-data-dir").IsAbsolute() &&
-+      args->GetSwitchValuePath("multipost-spaces").IsAbsolute()) {
++      args->HasSwitch("multipost-spaces") &&
++      (SidebarFile().empty() || SidebarFile().IsAbsolute())) {
 +    content::SetMultiPostCommand(&Dispatch);
 +  }
 +}
@@ -895,18 +996,19 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +BrowserView* CreateSpaceView(Browser* browser) {
 +  auto& state = State();
 +  const int index = state.loading;
-+  if (index < 0 || state.views[index] || !browser->is_type_normal() ||
++  if (index < 0 || state.entries[index].view || !browser->is_type_normal() ||
 +      browser->profile()->IsOffTheRecord() ||
-+      browser->profile()->GetPath().BaseName().value() != kFolders[index]) {
++      browser->profile()->GetPath().BaseName().value() !=
++          Folder(state.entries[index].id)) {
 +    return nullptr;
 +  }
 +  auto* view = new SpaceView(browser);
-+  state.views[index] = view->GetAsWeakPtr();
++  state.entries[index].view = view->GetAsWeakPtr();
 +  if (state.owner < 0) {
 +    state.owner = state.active = index;
 +    return view;
 +  }
-+  auto* original = state.views[state.owner].get();
++  auto* original = state.entries[state.owner].view.get();
 +  view->AttachBrowserWidget(original->browser_widget());
 +  view->SetVisible(false);
 +  view->SetBoundsRect(original->bounds());
@@ -918,7 +1020,8 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +}
 +
 +BrowserView* FindSpaceView(const BrowserWindowInterface* browser) {
-+  for (auto& view : State().views) {
++  for (const auto& entry : State().entries) {
++    const auto& view = entry.view;
 +    if (view && view->browser() == browser) {
 +      return view.get();
 +    }
@@ -936,7 +1039,7 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +}
 +
 +int SidebarWidth(const BrowserView* view) {
-+  return State().Slot(view) < 0 ? 0 : kWidth;
++  return State().Slot(view) < 0 || SidebarFile().empty() ? 0 : kWidth;
 +}
 +
 +bool DetachSpace(BrowserView* view) {
@@ -949,18 +1052,20 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +  if (index == state.owner) {
 +    [state.sidebar detach];
 +    state.sidebar = nil;
-+    state.views[index].reset();
++    state.entries[index].view.reset();
 +    state.active = state.owner = -1;
 +    state.closing = false;
++    state.Refresh();
 +    return false;
 +  }
-+  auto host = state.views[state.owner];
++  auto host = state.entries[state.owner].view;
 +  if (state.Current() == view) {
 +    state.Select(state.owner);
 +  }
-+  state.views[index].reset();
++  state.entries[index].view.reset();
 +  view->browser()->GetFeatures().TearDownPreBrowserWindowDestruction();
 +  view->parent()->RemoveChildViewT(view).reset();
++  state.Refresh();
 +  if (state.closing) {
 +    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
 +        FROM_HERE, base::BindOnce(
@@ -974,32 +1079,23 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +  return true;
 +}
 +
-+void SidebarAction(NSString* action, NSString* profile, NSString* tab) {
-+  auto& state = State();
-+  const auto method = base::SysNSStringToUTF8(action);
-+  if (method == "ready") {
-+    return state.Refresh();
-+  }
-+  if (method != "switchProfile" && method != "openTab" &&
-+      method != "activateTab" && method != "closeTab") {
++void ForwardSidebarMessage(NSDictionary* message) {
++  if (!State().events || ![NSJSONSerialization isValidJSONObject:message]) {
 +    return;
 +  }
-+  base::DictValue params;
-+  params.Set("profile", base::SysNSStringToUTF8(profile));
-+  if (method != "switchProfile" &&
-+      Index(Field(params, "profile")) != state.active) {
++  NSData* data = [NSJSONSerialization dataWithJSONObject:message
++                                                 options:0
++                                                   error:nil];
++  if (!data || data.length > kSidebarLimit) {
 +    return;
 +  }
-+  params.Set("targetId", base::SysNSStringToUTF8(tab));
-+  state.Run(method, params,
-+            base::BindOnce([](base::DictValue, std::string error) {
-+              if (!error.empty()) {
-+                [State().sidebar.view
-+                    evaluateJavaScript:@"document.getElementById('error')."
-+                                       @"textContent='操作未完成，请重试。'"
-+                     completionHandler:nil];
-+              }
-+            }));
++  auto body = base::JSONReader::ReadDict(
++      std::string_view(static_cast<const char*>(data.bytes), data.length),
++      base::JSON_PARSE_RFC);
++  if (body) {
++    State().Emit("MultiPost.sidebarMessage",
++                 base::DictValue().Set("message", std::move(*body)));
++  }
 +}
 +
 +}  // namespace multipost
@@ -1041,13 +1137,6 @@ Keep one BrowserView per profile and accept space commands only on the inherited
 +      ![message.body isKindOfClass:NSDictionary.class]) {
 +    return;
 +  }
-+  NSDictionary* command = message.body;
-+  for (NSString* key in @[ @"action", @"profile", @"targetId" ]) {
-+    if (![command[key] isKindOfClass:NSString.class]) {
-+      return;
-+    }
-+  }
-+  multipost::SidebarAction(command[@"action"], command[@"profile"],
-+                           command[@"targetId"]);
++  multipost::ForwardSidebarMessage(message.body);
 +}
 +@end

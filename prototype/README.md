@@ -1,6 +1,6 @@
 # Profile spaces on macOS
 
-This opt-in arm64 prototype keeps two regular Chromium profiles in one native window. Each profile owns its Browser, tab strip, toolbar, cookies and extensions. The second BrowserView borrows the first BrowserWidget. Switching changes the visible client view and native command target. Chromium restores each session on the next launch.
+This opt-in arm64 prototype hosts up to eight regular Chromium profiles in one native window. Each profile owns its Browser, tab strip, toolbar, cookies and extensions. The first BrowserView owns the BrowserWidget. The others borrow it. Switching changes the visible client view and native command target. Chromium restores each session on the next launch.
 
 ## Build and run
 
@@ -20,18 +20,30 @@ Use `--dev --prepare` to stop after source and toolchain setup, `--dev --gen` to
 
 The driver uses a dedicated directory under `$MP_BUILD_DIR/prototype` and the mock keychain. Edit `sidebar.html` and restart the driver to change the sidebar without rebuilding Chromium. The page runs in a nonpersistent WKWebView. Its message handler checks the view, main frame, local file and action. It can switch spaces and operate on tabs in the selected space.
 
-## Private commands
+## Private API v1
 
-The driver passes `--multipost-spaces=<absolute sidebar file>`, `--user-data-dir`, `--no-startup-window` and `--remote-debugging-pipe`. Use NUL-delimited JSON on inherited file descriptors 3 and 4. These commands are handled only on the root JSON pipe. Supplying a debugging port disables the custom handler. The browser does not register a public extension API.
+Start the browser with an absolute dedicated `--user-data-dir`, `--no-startup-window`, `--multipost-spaces` and `--remote-debugging-pipe`. Pass `--multipost-spaces=<absolute HTML file>` to reserve the sidebar. Omitting the file leaves the full window to Chromium. A debugging port disables the handler.
 
-| Method | Parameters |
-| --- | --- |
-| `MultiPost.listProfiles`, `MultiPost.getCurrentProfile` | None |
-| `MultiPost.ensureProfile`, `MultiPost.switchProfile` | `profile` is `personal` or `work` |
-| `MultiPost.openTab` | `profile` and an optional HTTP(S) URL in `url`. Defaults to a blank tab. |
-| `MultiPost.activateTab`, `MultiPost.closeTab` | `profile` and a `targetId` owned by that profile |
+Send NUL-terminated UTF-8 JSON on inherited descriptor 3 and read replies and events on descriptor 4. Requests use an integer `id`, a `method` below and an optional object `params`. Only root messages without `sessionId` enter this handler. The browser exposes no public extension API for these operations.
 
-Successful replies include the loaded profiles, their `browserContextId` values and tab lists. Once a window exists, `current` and `windowNumber` identify the selected space and native window. Opening a tab also returns its `targetId`. Keep the profile name across restarts and query fresh CDP identifiers. Await each profile load before issuing more commands.
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `MultiPost.getVersion` | None | Integer `apiVersion` and `maxProfiles` |
+| `MultiPost.subscribe` | Boolean `enabled` | Current snapshot. Events start disabled. |
+| `MultiPost.listProfiles`, `MultiPost.getCurrentProfile` | None | Snapshot of the profiles loaded in this process |
+| `MultiPost.ensureProfile` | `profile` | Snapshot. Creates or reopens a persistent profile once. The first one becomes active. |
+| `MultiPost.switchProfile` | `profile` | Snapshot with the selected profile |
+| `MultiPost.openTab` | `profile`, optional HTTP(S) `url` or `about:blank` | Snapshot plus `targetId`. Defaults to a blank tab. Does not switch profiles. |
+| `MultiPost.activateTab`, `MultiPost.closeTab` | `profile` and its `targetId` | Snapshot. Closing the last tab through this API leaves a blank tab. |
+| `MultiPost.postSidebarMessage` | JSON object `message` | Empty object once queued. Requires the optional sidebar. |
+
+The application supplies case-sensitive opaque IDs matching `[A-Za-z0-9_-]{1,48}`. Chromium hex-encodes their bytes for directory names. Reuse the same IDs after a restart. Names, colors and ordering belong to the application. A snapshot contains `profiles: [{id, browserContextId, tabs: [{targetId, title, url, active}]}]`, plus `current` and the numeric macOS `windowNumber` when a window exists. Query fresh context and target IDs on each launch.
+
+While subscribed, the browser emits `MultiPost.stateChanged` with the latest snapshot in `params`. Profile loads, switches, tab insertion, removal, movement, selection, title and URL updates can be coalesced. Replace application state with the snapshot. Do not count events as individual operations. Unsubscribe with `enabled: false`.
+
+The local WKWebView sends objects via `window.webkit.messageHandlers.spaces.postMessage(object)`. The pipe receives `MultiPost.sidebarMessage` with `params.message` while subscribed. In the other direction, `MultiPost.postSidebarMessage` delivers a standard window `message` event with the object in `event.data`. Messages are limited to 64 KiB of serialized JSON in each direction. Only the configured local main frame is trusted. The sample driver validates actions, selects the profile and target, and sends only presentation data back. Never turn arbitrary sidebar input into CDP calls.
+
+Match replies by `id`. Success carries `result`. Rejected commands carry `error.code = -32000` and a diagnostic `error.message`. Invalid IDs or URLs, unknown targets, a full profile table, a busy window and an unavailable sidebar are errors. Await each load before sending more profile commands. Re-read state after an asynchronous close. Check `apiVersion` before subscribing. Additive fields or commands can appear within a version. Incompatible changes require a new integer version. Clients must reject unsupported versions and ignore unknown fields.
 
 ## Verification
 

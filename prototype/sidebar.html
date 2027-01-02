@@ -13,8 +13,8 @@
     background: transparent; text-align: left; display: flex; gap: 7px; align-items: center; }
   button:focus-visible { outline: 2px solid light-dark(#225ac9, #8bb6ff); outline-offset: -2px; }
   button:hover { background: light-dark(#121a2610, #ffffff14); }
-  #spaces { display: flex; gap: 4px; }
-  #spaces button { flex: 1; justify-content: center; }
+  #spaces { display: flex; gap: 4px; flex-wrap: wrap; }
+  #spaces button { flex: 1; justify-content: center; padding: 8px 4px; }
   [aria-pressed=true], .row:has([aria-current=true]) { background: light-dark(white, #414854); font-weight: 600; }
   svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.65;
     stroke-linecap: round; stroke-linejoin: round; }
@@ -27,14 +27,7 @@
   #error { font-size: 12px; margin: 0 8px; }
 </style>
 <h1>MultiPost</h1>
-<nav id="spaces" aria-label="空间">
-  <button id="personal" aria-pressed="false">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 12 3l9 7v11h-6v-7H9v7H3Z"/></svg>个人
-  </button>
-  <button id="work" aria-pressed="false">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="15" rx="3"/><path d="M8 6V3h8v3M7 6v15M17 6v15"/></svg>工作
-  </button>
-</nav>
+<nav id="spaces" aria-label="空间"></nav>
 <button id="new"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建标签页</button>
 <nav id="tabs" aria-label="当前空间的标签页"></nav>
 <div id="error" role="alert"></div>
@@ -52,15 +45,30 @@
     find('error').textContent = '';
     window.webkit.messageHandlers.spaces.postMessage({action, profile, targetId: targetId || ''});
   }
-  for (const button of find('spaces').children) {
-    button.onclick = () => send('switchProfile', button.id);
-  }
   find('new').onclick = () => send('openTab');
   function render(state) {
     current = state.current;
-    for (const button of find('spaces').children) {
-      button.setAttribute('aria-pressed', String(button.id === current));
+    const choices = find('spaces');
+    const buttons = new Map([...choices.children].map(b => [b.dataset.id, b]));
+    const points = {};
+    for (const { id, label } of state.profiles) {
+      let button = buttons.get(id);
+      buttons.delete(id);
+      if (!button) {
+        button = document.createElement('button');
+        button.dataset.id = id;
+        button.onclick = () => send('switchProfile', id);
+        choices.append(button);
+      }
+      button.textContent = label;
+      button.setAttribute('aria-pressed', String(id === current));
     }
+    for (const button of buttons.values()) button.remove();
+    for (const button of choices.children) {
+      const r = button.getBoundingClientRect();
+      points[button.dataset.id] = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    }
+    window.webkit.messageHandlers.spaces.postMessage({ action: 'geometry', points });
     const tabs = find('tabs');
     const previousFocus = document.activeElement?.dataset.key;
     const rows = new Map([...tabs.children].map(row => [row.dataset.id, row]));
@@ -87,6 +95,11 @@
         || tabs.querySelector('[aria-current=true]') || find('new')).focus();
     }
   }
+  window.addEventListener('message', ({ source, data }) => {
+    if (source !== window || !data) return;
+    if (data.type === 'state') render(data);
+    if (data.type === 'error') find('error').textContent = '操作未完成，请重试。';
+  });
   send('ready', '');
 </script>
 </html>

@@ -35,6 +35,7 @@ async function waitFor(label, check) {
 
 const { server, origin } = await site();
 const ids = Object.keys(accounts);
+const third = 'Review_3';
 let app;
 const command = (method, params) => app.spaces(method, params);
 const test = (op, params) => command('test', { op, ...params });
@@ -56,19 +57,22 @@ const website = `(() => ({
 async function launch() {
   app = await start(name, true);
   const state = await command('listProfiles');
-  assert.equal(state.profiles.length, 2);
+  assert.equal(state.profiles.length, 3);
+  assert.equal(app.version.apiVersion, 1);
+  assert(app.version.maxProfiles >= 3);
   const contexts = state.profiles.map(p => p.browserContextId);
-  assert(contexts.every(Boolean) && new Set(contexts).size === 2);
+  assert(contexts.every(Boolean) && new Set(contexts).size === 3);
   assert.equal(existsSync(join(folder, 'DevToolsActivePort')), false);
   const listeners = spawnSync('/usr/sbin/lsof',
     ['-nP', '-a', '-p', String(app.pid), '-iTCP', '-sTCP:LISTEN', '-Fn'], { encoding: 'utf8' });
   assert.equal(listeners.status, 1, 'Unexpected TCP listener or lsof failure: ' + listeners.stdout);
   assert(!listeners.stderr, listeners.stderr);
-  assert.equal((await command('ensureProfile', { profile: 'work' })).profiles.length, 2);
-  await assert.rejects(command('ensureProfile', { profile: '../invalid' }), /Unknown profile/);
+  assert.equal((await command('ensureProfile', { profile: 'work' })).profiles.length, 3);
+  for (const profile of ['', '../invalid', 'x'.repeat(49)])
+    await assert.rejects(command('ensureProfile', { profile }), /Invalid profile ID/);
   await assert.rejects(command('openTab', { profile: 'work', url: 'data:text/plain,blocked' }), /Unsupported/);
   report.launches.push({ pid: app.pid, product: app.info.product, contexts });
-  record('two contexts', report.launches.at(-1));
+  record('three contexts', report.launches.at(-1));
   return state;
 }
 
@@ -172,6 +176,53 @@ async function keyboard(number) {
   }
 }
 
+async function eventChecks() {
+  const changed = (label, check) => waitFor(label, () => {
+    const snapshot = app.live.state;
+    return snapshot?.profiles.length === 3 && check(snapshot);
+  });
+  await changed('profile load event', state => state.profiles.some(p => p.id === third));
+  await select(third);
+  await changed('profile switch event', state => state.current === third);
+  const { targetId } = await open(third, '/notes/' + third);
+  const selected = state => tabs(state, third).find(t => t.targetId === targetId);
+  await changed('tab created and selected', state => selected(state)?.active);
+  const page = await attach(third, targetId);
+  await waitFor('third profile document', async () => (await page.evaluate(website)).account === '未登录');
+  await page.evaluate("document.title = 'Changed title'");
+  await changed('title changed', state => selected(state)?.title === 'Changed title');
+  await page.evaluate("location.hash = 'changed'");
+  await changed('URL changed', state => selected(state)?.url.endsWith('#changed'));
+  const original = tabs(await current(), third)[0];
+  await test('moveFirstToLast');
+  await changed('tab moved', state => tabs(state, third).at(-1).targetId === original.targetId);
+  await activate(third, original.targetId);
+  await changed('selection changed', state => !selected(state)?.active);
+  await close(third, targetId);
+  await changed('tab removed', state => !selected(state));
+  await command('subscribe', { enabled: false });
+  const count = app.live.changes;
+  await select('personal');
+  await sleep(250);
+  assert.equal(app.live.changes, count);
+  await command('subscribe', { enabled: true });
+  await select('work');
+  await changed('resubscribed', state => state.current === 'work');
+  record('API, profile, selection, move, title, URL, close and subscription', app.version);
+}
+
+async function withoutSidebar() {
+  app = await start(name, true, { withSidebar: false });
+  await select('work');
+  const state = await test('probe');
+  assert.equal(state.sidebarWidth, 0);
+  assert.equal(state.sidebarWindow, 0);
+  assert.equal(state.current, 'work');
+  await assert.rejects(command('postSidebarMessage', { message: {} }), /Sidebar unavailable/);
+  record('optional host', { width: state.sidebarWidth, current: state.current });
+  await shutdown();
+}
+
 async function restore() {
   const state = await launch();
   for (const profile of ids) {
@@ -191,6 +242,7 @@ async function restore() {
 
 try {
   await launch();
+  await eventChecks();
   await select('personal');
   for (const profile of ids) {
     writeExtension(folder, profile, origin);
@@ -232,7 +284,10 @@ try {
   const number = await probe('personal');
   assert.deepEqual(await assertIdentity(pages.personal, 'personal'), saved.personal);
   await screenshot('personal', number);
-  await test('clickWork');
+  const point = await waitFor('sidebar work coordinates', () => app.live.points.work);
+  const clicks = app.live.actions;
+  await test('clickSidebar', point);
+  await waitFor('sidebar action via the driver', () => app.live.actions > clicks);
   await probe('work', number);
   record('work selected via sidebar mouse events', true);
   await test('background');
@@ -253,6 +308,7 @@ try {
   await shutdown();
   await restore();
   await shutdown();
+  await withoutSidebar();
   record('complete', true);
 } catch (error) {
   record('failed', error.message);

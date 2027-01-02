@@ -39,13 +39,29 @@ export async function* records(stream) {
   if (buffer.length) throw new Error('Truncated CDP message');
 }
 
-export async function start(name, test = false) {
+export const labels = new Map([['personal', '个人'], ['work', '工作'], ['Review_3', '审阅']]);
+
+// Only the application interprets sidebar messages. Never forward arbitrary methods.
+export function sidebarCommand(message, state) {
+  if (!message || !state) return;
+  const { action, profile, targetId } = message;
+  const space = state.profiles.find(item => item.id === profile);
+  if (!space) return;
+  if (action === 'switchProfile') return [action, { profile }];
+  if (profile !== state.current) return;
+  if (action === 'openTab') return [action, { profile }];
+  if (['activateTab', 'closeTab'].includes(action) && space.tabs.some(t => t.targetId === targetId)) {
+    return [action, { profile, targetId }];
+  }
+}
+
+export async function start(name, test = false, { withSidebar = true, profiles = [...labels.keys()] } = {}) {
   const dir = dataDirectory(name);
   const args = [
     '--user-data-dir=' + dir, '--profile-directory=Default', '--use-mock-keychain',
     '--no-first-run', '--no-default-browser-check', '--no-startup-window',
     '--disable-background-mode', '--disable-background-networking', '--disable-sync',
-    '--remote-debugging-pipe', '--multipost-spaces=' + sidebar,
+    '--remote-debugging-pipe', withSidebar ? '--multipost-spaces=' + sidebar : '--multipost-spaces',
     ...(test ? ['--multipost-test'] : []),
   ];
   const child = spawn(executable, args, {
@@ -107,9 +123,48 @@ export async function start(name, test = false) {
   try {
     const info = await call('Browser.getVersion');
     if (!info.product.endsWith('/150.0.7871.186')) throw new Error('Unexpected build ' + info.product);
-    for (const profile of ['personal', 'work']) await spaces('ensureProfile', { profile });
+    const version = await spaces('getVersion');
+    if (version.apiVersion !== 1 || profiles.length > version.maxProfiles)
+      throw new Error('Unsupported spaces API or profile count');
+    const live = { changes: 0, state: null, ready: false, points: {}, actions: 0 };
+    const post = message => spaces('postSidebarMessage', { message });
+    const present = () => {
+      if (!live.ready || !live.state?.current) return;
+      const { current, profiles } = live.state;
+      const model = profiles.map(({ id, tabs }) => ({
+        id, label: labels.get(id) || id,
+        tabs: id === current ? tabs.map(({ targetId, title, active }) => ({ targetId, title, active })) : [],
+      }));
+      post({ type: 'state', current, profiles: model }).catch(error => {
+        if (!failure) console.error('Sidebar update:', error.message);
+      });
+    };
+    events.addEventListener('MultiPost.stateChanged', event => {
+      live.changes++;
+      live.state = event.detail.params;
+      present();
+    });
+    events.addEventListener('MultiPost.sidebarMessage', event => {
+      const { message } = event.detail.params;
+      if (message.action === 'ready') {
+        live.ready = true;
+        present();
+        return;
+      }
+      if (test && message.action === 'geometry') {
+        live.points = message.points;
+        return;
+      }
+      const request = sidebarCommand(message, live.state);
+      if (request) {
+        live.actions++;
+        spaces(...request).catch(() => post({ type: 'error' }).catch(() => {}));
+      }
+    });
+    live.state = await spaces('subscribe', { enabled: true });
+    for (const profile of profiles) await spaces('ensureProfile', { profile });
     return {
-      call, spaces, events, dir, pid: child.pid, exit, stop, info,
+      call, spaces, events, dir, pid: child.pid, exit, stop, info, version, live,
       get exited() { return child.exitCode !== null || child.signalCode !== null; },
     };
   } catch (error) {
