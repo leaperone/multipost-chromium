@@ -9,6 +9,7 @@ Custom Chromium kernel build pipeline for **MultiPost Browser**, layering MultiP
   - `001-multipost-agent-switches.patch` — adds `--multipost-agent` and `--multipost-task-space` switches and propagates them from Browser process to Renderer processes (end-to-end verification patch for CI builds).
   - `002-restore-runtime-bindings.patch` restores upstream V8 Runtime events and global bindings on all three platforms.
   - `003-macos-profile-spaces.patch` adds the opt-in [single-window profile prototype](prototype/README.md) through the macOS series.
+  - `004-macos-runtime-metal-shaders.patch` makes offline shader compilation optional for local macOS development.
 - **Target**: Linux `x86_64` AppImage & `.tar.xz` built on free public GitHub Actions runners via staged ninja relay (`prep` -> `build_part_01..10` -> `package`).
 
 ## Windows / macOS

@@ -14,7 +14,7 @@ platforms/macos/build.sh --dev
 node prototype/driver.mjs
 ```
 
-Set `MP_SDK_PATH` to an installed macOS SDK directory to override the default. The pinned Chromium release targets SDK 26.5. The developer build uses the official lite source archive and the macOS download lists. It skips ChromeDriver, signing and packaging. Without `--dev`, the existing release workflow still applies.
+Set `MP_SDK_PATH` to an installed macOS SDK directory to override the default. The pinned Chromium release targets SDK 26.5. The developer build uses the official lite source archive and the macOS download lists. It skips ChromeDriver, signing and packaging. It also uses ANGLE’s built-in shader sources at runtime, so the optional offline Metal toolchain is unnecessary for this mode. Without `--dev`, the existing release workflow still applies.
 
 Use `--dev --prepare` to stop after source and toolchain setup, `--dev --gen` to generate Ninja files, or `--dev <object target>` to compile an individual object. Source preparation runs once per build directory. When changing a patch, update the prepared source tree as well. To replay the full series from scratch, select a new empty build directory. Repeating `--dev` retains the output in `src/out/Default`.
 
