@@ -8,3 +8,5 @@ use_thin_lto = false
 enable_dsyms = false
 # The lite archive omits native esbuild. Use the same TypeScript path as release.
 devtools_skip_typecheck = false
+# Clang 22 treats a C++ header with -fmodule-name as a module interface.
+enable_precompiled_headers = false
